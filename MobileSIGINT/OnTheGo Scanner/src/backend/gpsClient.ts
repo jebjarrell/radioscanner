@@ -3,8 +3,6 @@ import net from 'node:net';
 import { GPSD_CONFIG } from '../config/index.js';
 
 import { LAT_MAX, LAT_MIN, LON_MAX, LON_MIN } from './constants.js';
-import { getManualGpsFallback } from './settings.js';
-import { clamp } from './storage/validation.js';
 import { TypedEventEmitter } from './utils/typedEventEmitter.js';
 
 export interface GpsStatus {
@@ -39,80 +37,93 @@ export class GpsClient extends TypedEventEmitter<GpsEvents> {
   }
 
   async start(): Promise<void> {
-    if (this.socket && !this.socket.destroyed) {
-      return;
-    }
-
-    await new Promise<void>((resolve, reject) => {
-      const socket = net.createConnection({ host: this.host, port: this.port }, () => {
-        this.socket = socket;
-        this.status.connected = true;
-        this.status.lastChecked = Date.now();
-        socket.write('?WATCH={"enable":false}\n');
+    if (this.socket && !this.socket.destroyed) return;
+    return new Promise<void>((resolve, reject) => {
+      let pending = '';
+      const socket = net.createConnection({ host: this.host, port: this.port });
+      this.socket = socket;
+      const timeout = setTimeout(() => socket.destroy(new Error('GPS connection timed out')), 2000);
+      socket.once('connect', () => {
+        clearTimeout(timeout);
+        this.status = { connected: true, lastFix: null, lastChecked: Date.now() };
+        socket.write('?WATCH={"enable":true,"json":true};\n');
         this.emit('connected');
         resolve();
       });
-
-      const handleError = (err: Error) => {
-        this.status.connected = false;
-        this.status.lastError = err.message;
-        this.status.lastChecked = Date.now();
-        this.emit('error', err);
-        socket.destroy();
-        reject(err);
-      };
-
-      socket.once('error', handleError);
-      socket.once('close', () => {
-        this.status.connected = false;
-        this.emit('disconnected');
-        if (this.socket === socket) {
-          this.socket = null;
+      socket.setEncoding('utf8');
+      socket.on('data', (chunk) => {
+        pending += chunk;
+        const lines = pending.split('\n');
+        pending = lines.pop() ?? '';
+        if (pending.length > 65536) {
+          socket.destroy(new Error('Oversized GPS message'));
+          return;
         }
+        for (const line of lines) {
+          let msg;
+          try {
+            msg = JSON.parse(line);
+          } catch {
+            continue;
+          }
+          if (msg?.class !== 'TPV') continue;
+          const { lat, lon, mode, time, altMSL, alt } = msg;
+          const now = Date.now();
+          const timestamp = time === undefined ? now : Date.parse(time);
+          this.status.lastChecked = now;
+          this.status.lastFix = null;
+          if (
+            (mode !== 2 && mode !== 3) ||
+            !Number.isFinite(lat) ||
+            !Number.isFinite(lon) ||
+            lat < LAT_MIN ||
+            lat > LAT_MAX ||
+            lon < LON_MIN ||
+            lon > LON_MAX ||
+            !Number.isFinite(timestamp) ||
+            timestamp > now + 1000 ||
+            now - timestamp > 10000
+          )
+            continue;
+          const height = altMSL ?? alt;
+          this.status.lastFix = {
+            lat,
+            lon,
+            timestamp,
+            alt: mode === 3 && Number.isFinite(height) ? height : undefined,
+          };
+        }
+      });
+      socket.once('error', (err) => {
+        clearTimeout(timeout);
+        this.status = { connected: false, lastFix: null, lastError: err.message };
+        reject(err);
+        if (this.listenerCount('error')) this.emit('error', err);
+      });
+      socket.once('close', () => {
+        clearTimeout(timeout);
+        reject(new Error('GPS socket closed'));
+        if (this.socket !== socket) return;
+        this.status.connected = false;
+        this.status.lastFix = null;
+        this.socket = null;
+        this.emit('disconnected');
       });
     });
   }
 
   stop(): void {
-    if (this.socket) {
-      this.socket.destroy();
-      this.socket.removeAllListeners();
-      this.socket = null;
-    }
-    this.status.connected = false;
-    this.status.lastChecked = Date.now();
+    this.socket?.destroy();
+    this.socket = null;
+    this.status = { connected: false, lastFix: null };
   }
 
   getStatus(): GpsStatus {
-    const status = { ...this.status };
-    const manual = getManualGpsFallback();
-    const hasFix =
-      status.lastFix &&
-      typeof status.lastFix.lat === 'number' &&
-      typeof status.lastFix.lon === 'number';
-
-    if (!hasFix && manual.enabled && manual.lat !== null && manual.lon !== null) {
-      status.lastFix = {
-        lat: manual.lat,
-        lon: manual.lon,
-        alt: undefined,
-        timestamp: manual.updatedAt ?? Date.now(),
-      };
-    }
-
-    return status;
-  }
-
-  setLastFix(fix: GpsFix): void {
-    const lat = clamp(fix.lat, LAT_MIN, LAT_MAX);
-    const lon = clamp(fix.lon, LON_MIN, LON_MAX);
-    const alt = typeof fix.alt === 'number' && Number.isFinite(fix.alt) ? fix.alt : undefined;
-
-    this.status.lastFix = {
-      lat,
-      lon,
-      alt,
-      timestamp: fix.timestamp,
+    const fix = this.status.lastFix;
+    return {
+      ...this.status,
+      lastFix:
+        this.status.connected && fix && Date.now() - fix.timestamp <= 10000 ? { ...fix } : null,
     };
   }
 }

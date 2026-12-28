@@ -29,6 +29,10 @@ describe('PeakDetector.detectPeaks', () => {
     expect(peaks[0].width).toBeGreaterThanOrEqual(1);
   });
 
+  it('does not use the shoulders of the excluded DC spike to hide a weak station', () => {
+    const bins = makeBins(1024, -94, { 511: -12, 512: -6, 513: -12, 544: -55 });
+    expect(new PeakDetector().detectPeaks(bins, 0, 2000).map((p) => p.bin)).toEqual([544]);
+  });
   it('rejects peaks below the minimum SNR', () => {
     const bins = makeBins(16, -90, { 8: -86 }); // snr 4 < default 6
     expect(new PeakDetector().detectPeaks(bins, 0, 1000)).toEqual([]);

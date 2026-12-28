@@ -17,7 +17,6 @@ export const useDrones = (): Drone[] => {
       return [];
     }
 
-    const { lat: userLat, lon: userLon } = userPosition;
     const now = Date.now();
 
     return raw
@@ -26,8 +25,13 @@ export const useDrones = (): Drone[] => {
         ...drone,
         lastSeen: drone.lastSeen || now,
         distance:
-          drone.operatorLat != null && drone.operatorLon != null
-            ? haversineDistance(userLat, userLon, drone.operatorLat, drone.operatorLon)
+          userPosition && drone.operatorLat != null && drone.operatorLon != null
+            ? haversineDistance(
+                userPosition.lat,
+                userPosition.lon,
+                drone.operatorLat,
+                drone.operatorLon,
+              )
             : undefined,
       }));
   }, [telemetry, userPosition]);

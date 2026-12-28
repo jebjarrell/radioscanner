@@ -17,7 +17,7 @@ if (root) {
 }
 
 // Register Service Worker for offline caching
-if ('serviceWorker' in navigator) {
+if (!window.onthego && import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
     navigator.serviceWorker
       .register('/service-worker.js')

@@ -2,7 +2,21 @@ import BetterSqlite3 from 'better-sqlite3';
 
 type SqliteDatabase = BetterSqlite3.Database;
 
+type Capture = {
+  centerHz: number;
+  requestedCenterHz?: number;
+  sampleRate: number;
+  gain: number | 'auto';
+  fix: { lat: number; lon: number; timestamp: number } | null;
+};
 type RecentSignalRow = {
+  deviceLat: number | null;
+  deviceLon: number | null;
+  centerHz: number | null;
+  requestedCenterHz: number | null;
+  sampleRate: number | null;
+  gain: string | null;
+  fixTime: number | null;
   ts: number;
   frequency: number;
   signalStrength: number;
@@ -11,7 +25,6 @@ type RecentSignalRow = {
 
 export class SignalDatabase {
   private readonly insertStmt: BetterSqlite3.Statement;
-  private readonly deleteOldStmt: BetterSqlite3.Statement;
   private readonly recentStmt: BetterSqlite3.Statement;
   private readonly exportStmt: BetterSqlite3.Statement;
 
@@ -30,20 +43,29 @@ export class SignalDatabase {
       CREATE INDEX IF NOT EXISTS idx_signals_freq ON signals(frequency);
     `);
 
+    const columns = db.pragma('table_info(signals)') as { name: string }[];
+    for (const [key, type] of Object.entries({
+      centerHz: 'INTEGER',
+      requestedCenterHz: 'INTEGER',
+      sampleRate: 'INTEGER',
+      gain: 'TEXT',
+      fixTime: 'INTEGER',
+    })) {
+      if (!columns.some((c) => c.name === key))
+        db.exec('ALTER TABLE signals ADD COLUMN ' + key + ' ' + type);
+    }
     this.insertStmt = this.db.prepare(`
-      INSERT INTO signals (ts, frequency, signalStrength, bandwidth, deviceLat, deviceLon)
-      VALUES (?, ?, ?, ?, NULL, NULL)
+      INSERT INTO signals(ts,frequency,signalStrength,bandwidth,deviceLat,deviceLon,centerHz,sampleRate,gain,fixTime,requestedCenterHz)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)
     `);
-
-    this.deleteOldStmt = this.db.prepare(`DELETE FROM signals WHERE ts < ?`);
     this.recentStmt = this.db.prepare(`
-      SELECT ts, frequency, signalStrength, bandwidth
+      SELECT ts, frequency, signalStrength, bandwidth,deviceLat,deviceLon,centerHz,sampleRate,gain,fixTime,requestedCenterHz
       FROM signals
       ORDER BY ts DESC
       LIMIT ?
     `);
     this.exportStmt = this.db.prepare(`
-      SELECT ts, frequency, signalStrength, bandwidth
+      SELECT ts, frequency, signalStrength, bandwidth,deviceLat,deviceLon,centerHz,sampleRate,gain,fixTime,requestedCenterHz
       FROM signals
       WHERE (? IS NULL OR ts >= ?)
         AND (? IS NULL OR ts <= ?)
@@ -51,19 +73,26 @@ export class SignalDatabase {
     `);
   }
 
-  insertPeak(ts: number, frequencyMHz: number, dBfs: number, bandwidthHz: number): void {
-    try {
-      this.insertStmt.run(ts, frequencyMHz, dBfs, bandwidthHz);
-      const ttl = Date.now() - 60 * 60 * 1000;
-      this.deleteOldStmt.run(ttl);
-    } catch (error) {
-      console.error(
-        'Failed to insert signal peak:',
-        { ts, frequencyMHz, dBfs, bandwidthHz },
-        error,
-      );
-      // Non-critical: don't throw, allow scanning to continue
-    }
+  insertPeak(
+    ts: number,
+    frequencyMHz: number,
+    dBfs: number,
+    bandwidthHz: number,
+    capture?: Capture,
+  ): void {
+    this.insertStmt.run(
+      ts,
+      frequencyMHz,
+      dBfs,
+      bandwidthHz,
+      capture?.fix?.lat ?? null,
+      capture?.fix?.lon ?? null,
+      capture?.centerHz ?? null,
+      capture?.sampleRate ?? null,
+      capture ? String(capture.gain) : null,
+      capture?.fix?.timestamp ?? null,
+      capture?.requestedCenterHz ?? null,
+    );
   }
 
   getRecent(limit = 200): RecentSignalRow[] {
@@ -75,16 +104,21 @@ export class SignalDatabase {
     }
   }
 
+  getActive(now: number): RecentSignalRow[] {
+    return this.db
+      .prepare(
+        `
+      SELECT * FROM (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY frequency ORDER BY ts DESC, id DESC) AS position
+        FROM signals WHERE ts BETWEEN ? AND ? AND centerHz IS NOT NULL
+      ) WHERE position=1 ORDER BY ts DESC
+    `,
+      )
+      .all(now - 10000, now) as RecentSignalRow[];
+  }
+
   getCount(): number {
-    try {
-      const row = this.db.prepare(`SELECT COUNT(*) as count FROM signals`).get() as
-        | { count: number }
-        | undefined;
-      return row?.count ?? 0;
-    } catch (error) {
-      console.error('Failed to get signal count:', error);
-      return 0;
-    }
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM signals').get() as { n: number }).n;
   }
 
   exportToCsv(start?: number, end?: number): string {
@@ -95,10 +129,11 @@ export class SignalDatabase {
         end ?? null,
         end ?? null,
       ) as RecentSignalRow[];
-      const header = 'TimestampISO,FrequencyMHz,SignalStrength_dBFS,Bandwidth_Hz\n';
+      const header =
+        'TimestampISO,FrequencyMHz,SignalStrength_dBFS,Bandwidth_Hz,Source,CommandedCenter_Hz,CommandedRate_Hz,CommandedGain_dB,DeviceLat,DeviceLon,FixTimestampISO,RequestedCenter_Hz\n';
       const lines = rows.map(
         (row) =>
-          `${new Date(row.ts).toISOString()},${row.frequency},${row.signalStrength},${row.bandwidth}`,
+          `${new Date(row.ts).toISOString()},${row.frequency},${row.signalStrength},${row.bandwidth},${row.centerHz == null ? 'legacy-unverified' : 'rtl_tcp-commanded'},${row.centerHz ?? ''},${row.sampleRate ?? ''},${row.gain ?? ''},${row.deviceLat ?? ''},${row.deviceLon ?? ''},${row.fixTime ? new Date(row.fixTime).toISOString() : ''},${row.requestedCenterHz ?? ''}`,
       );
       return header + lines.join('\n');
     } catch (error) {

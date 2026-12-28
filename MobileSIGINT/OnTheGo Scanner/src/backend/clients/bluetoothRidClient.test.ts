@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { EventEmitter } from 'node:events';
+
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { IdType, MessageType, UaType } from './astmParser';
@@ -55,6 +57,30 @@ describe('BluetoothRidClient', () => {
   afterEach(() => {
     client.stop();
     vi.useRealTimers();
+  });
+
+  it('registers the default-export adapter and starts scanning when already powered on', async () => {
+    const adapter = Object.assign(new EventEmitter(), {
+      state: 'poweredOn',
+      startScanningAsync: vi.fn().mockResolvedValue(undefined),
+      stopScanning: vi.fn(),
+    });
+    vi.doMock('@abandonware/noble', () => ({ default: adapter }));
+    try {
+      await client.start();
+      expect(client.isScanning()).toBe(true);
+      expect(adapter.startScanningAsync).toHaveBeenCalledWith(['fffa'], true);
+      adapter.emit('discover', {
+        address: '10:01:02:03:04:05',
+        advertisement: { serviceData: [{ uuid: 'fffa', data: wrap(basicIdMessage('DEMO')) }] },
+      });
+      expect(client.getDetections()[0].droneId).toBe('DEMO');
+      client.stop();
+      expect(adapter.listenerCount('discover')).toBe(0);
+      expect(adapter.stopScanning).toHaveBeenCalledOnce();
+    } finally {
+      vi.doUnmock('@abandonware/noble');
+    }
   });
 
   it('reports no detections before any advertisement arrives', () => {

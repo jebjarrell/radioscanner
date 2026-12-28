@@ -64,7 +64,7 @@ export function useNotifications(): void {
 
   // Monitor aircraft proximity
   useEffect(() => {
-    if (!enabled || !aircraftProximityEnabled || !telemetry) {
+    if (!enabled || !aircraftProximityEnabled || !telemetry || !userPosition) {
       return;
     }
 

@@ -1,88 +1,63 @@
-import BetterSqlite3 from 'better-sqlite3';
+import type BetterSqlite3 from 'better-sqlite3';
 
-import type { DroneRecord } from './validation.js';
+import type { RemoteIdPayload } from '../clients/kismetRid.js';
 
-const MAX_RECORDS = 100;
+import { csvEscape } from './aircraftDb.js';
 
 export class DroneDatabase {
-  private readonly insertStmt: BetterSqlite3.Statement<DroneRecord>;
-
+  private readonly insert: BetterSqlite3.Statement;
   constructor(private readonly db: BetterSqlite3.Database) {
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS drones (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        drone_id TEXT UNIQUE NOT NULL,
-        manufacturer TEXT,
-        model TEXT,
-        drone_lat REAL,
-        drone_lon REAL,
-        drone_altitude REAL,
-        operator_lat REAL,
-        operator_lon REAL,
-        speed REAL,
-        heading REAL,
-        last_seen INTEGER,
-        created_at INTEGER DEFAULT (strftime('%s','now')*1000)
-      );
-      CREATE INDEX IF NOT EXISTS idx_drones_last_seen ON drones(last_seen);
-    `);
-    this.insertStmt = this.db.prepare(`
-      INSERT INTO drones (
-        drone_id, manufacturer, model, drone_lat, drone_lon, drone_altitude,
-        operator_lat, operator_lon, speed, heading, last_seen
-      )
-      VALUES (
-        @droneId, @manufacturer, @model, @droneLat, @droneLon, @droneAltitude,
-        @operatorLat, @operatorLon, @speed, @heading, @ts
-      )
-      ON CONFLICT(drone_id) DO UPDATE SET
-        manufacturer=excluded.manufacturer,
-        model=excluded.model,
-        drone_lat=excluded.drone_lat,
-        drone_lon=excluded.drone_lon,
-        drone_altitude=excluded.drone_altitude,
-        operator_lat=excluded.operator_lat,
-        operator_lon=excluded.operator_lon,
-        speed=excluded.speed,
-        heading=excluded.heading,
-        last_seen=excluded.last_seen
-    `);
+    db.exec(`CREATE TABLE IF NOT EXISTS drone_observations(
+     drone_id TEXT NOT NULL,manufacturer TEXT,model TEXT,drone_lat REAL,drone_lon REAL,
+     drone_altitude REAL,operator_lat REAL,operator_lon REAL,speed REAL,heading REAL,last_seen INTEGER NOT NULL,
+     source TEXT NOT NULL,PRIMARY KEY(drone_id,last_seen,source));
+     CREATE INDEX IF NOT EXISTS idx_drone_time ON drone_observations(last_seen);`);
+    this.insert = db.prepare(
+      'INSERT OR IGNORE INTO drone_observations VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+    );
   }
-
-  insertBatch(records: DroneRecord[]): void {
-    if (!records.length) {
-      return;
-    }
-    try {
-      const tx = this.db.transaction((rows: DroneRecord[]) => {
-        for (const record of rows) {
-          this.insertStmt.run(record);
-        }
-        this.db.exec(`
-          DELETE FROM drones
-          WHERE id NOT IN (
-            SELECT id FROM drones
-            ORDER BY last_seen DESC
-            LIMIT ${MAX_RECORDS}
-          )
-        `);
-      });
-      tx(records);
-    } catch (error) {
-      console.error('Failed to insert drone batch:', { count: records.length }, error);
-      // Non-critical: don't throw, allow telemetry to continue
-    }
+  insertBatch(rows: RemoteIdPayload[]): void {
+    if (!rows.length) return;
+    this.db.transaction(() => {
+      for (const d of rows)
+        this.insert.run(
+          d.droneId,
+          d.manufacturer,
+          d.model,
+          d.droneLat,
+          d.droneLon,
+          d.droneAltitude,
+          d.operatorLat,
+          d.operatorLon,
+          d.speed,
+          d.heading,
+          d.lastSeen,
+          d.source ?? 'unknown',
+        );
+    })();
   }
-
-  getCount(): number {
-    try {
-      const row = this.db.prepare(`SELECT COUNT(*) as count FROM drones`).get() as {
-        count: number;
-      };
-      return row?.count ?? 0;
-    } catch (error) {
-      console.error('Failed to get drone count:', error);
-      return 0;
-    }
+  getCount() {
+    return (this.db.prepare('SELECT COUNT(*) AS n FROM drone_observations').get() as { n: number })
+      .n;
+  }
+  exportToCsv(start?: number, end?: number, id?: string): string {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM drone_observations WHERE last_seen BETWEEN ? AND ?
+     AND (? IS NULL OR drone_id=?) ORDER BY last_seen DESC`,
+      )
+      .raw()
+      .all(start ?? 0, end ?? Number.MAX_SAFE_INTEGER, id ?? null, id ?? null) as unknown[][];
+    const header =
+      'DroneId,Manufacturer,Model,DroneLat,DroneLon,DroneAltitude,OperatorLat,OperatorLon,Speed,Heading,LastSeen,Source\n';
+    return (
+      header +
+      rows
+        .map((row) => {
+          row[10] = new Date(Number(row[10])).toISOString();
+          return row.map(csvEscape).join(',');
+        })
+        .join('\n')
+    );
   }
 }

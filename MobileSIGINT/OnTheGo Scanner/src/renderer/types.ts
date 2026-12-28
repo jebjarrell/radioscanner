@@ -1,10 +1,7 @@
+import type { RtlTcpStatus } from '../types/rf.js';
+
 export interface TelemetryHealthSnapshot {
-  rtlTcp: {
-    connected: boolean;
-    banner?: string;
-    lastError?: string;
-    lastConnectedAt?: number;
-  };
+  rtlTcp: RtlTcpStatus;
   dump1090: {
     healthy: boolean;
     lastError?: string;
@@ -37,6 +34,7 @@ export interface TelemetryAircraft {
   lon?: number;
   alt_baro?: number;
   seen?: number;
+  observedAt?: number;
   [key: string]: unknown;
 }
 
@@ -57,11 +55,15 @@ export interface TelemetryDrone {
 }
 
 export interface TelemetryFrame {
+  persistent?: boolean;
+  recordingError?: string;
+  mode?: 'mock' | 'live';
   timestamp: string;
   health: TelemetryHealthSnapshot;
   aircraft: TelemetryAircraft[];
   drone: {
     ridAvailable: boolean;
+    bluetoothAvailable?: boolean;
     detections: TelemetryDrone[];
   };
   signals: {

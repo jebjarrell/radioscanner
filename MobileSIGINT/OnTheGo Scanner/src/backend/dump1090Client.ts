@@ -27,6 +27,7 @@ export interface Dump1090Aircraft {
   lon?: number;
   alt_baro?: number;
   seen?: number;
+  observedAt?: number;
   [key: string]: unknown;
 }
 
@@ -61,16 +62,21 @@ function sanitizeAircraft(entry: Record<string, unknown>): Dump1090Aircraft | nu
   if (typeof entry.flight === 'string') {
     sanitized.flight = entry.flight.trim();
   }
-  if (typeof entry.lat === 'number') {
+  if (typeof entry.lat === 'number' && entry.lat >= LAT_MIN && entry.lat <= LAT_MAX) {
     sanitized.lat = clamp(entry.lat, LAT_MIN, LAT_MAX);
   }
-  if (typeof entry.lon === 'number') {
+  if (typeof entry.lon === 'number' && entry.lon >= LON_MIN && entry.lon <= LON_MAX) {
     sanitized.lon = clamp(entry.lon, LON_MIN, LON_MAX);
   }
-  if (typeof entry.alt_baro === 'number') {
-    const altitude = clamp(entry.alt_baro, ALTITUDE_MIN_FT, ALTITUDE_MAX_FT);
+  const reportedAltitude = entry.alt_baro ?? entry.altitude;
+  if (typeof reportedAltitude === 'number') {
+    const altitude = clamp(reportedAltitude, ALTITUDE_MIN_FT, ALTITUDE_MAX_FT);
     sanitized.alt_baro = Math.round(altitude);
   }
+  if (typeof entry.squawk === 'string') sanitized.squawk = entry.squawk;
+  if (typeof entry.baro_rate === 'number') sanitized.baro_rate = entry.baro_rate;
+  if (typeof entry.vert_rate === 'number') sanitized.vert_rate = entry.vert_rate;
+  if (typeof entry.seen_pos === 'number') sanitized.seen_pos = Math.max(0, entry.seen_pos);
   if (typeof entry.seen === 'number') {
     sanitized.seen = Math.max(0, entry.seen);
   }
@@ -153,12 +159,21 @@ export class Dump1090Client extends TypedEventEmitter<Dump1090Events> {
         )
         .filter((entry): entry is Dump1090Aircraft => Boolean(entry));
 
+      const sourceNow =
+        typeof payload.now === 'number' && payload.now > 0
+          ? Math.min(now, payload.now * 1000)
+          : now;
+      for (const ac of aircraft) {
+        const age = typeof ac.seen_pos === 'number' ? ac.seen_pos : (ac.seen ?? 0);
+        ac.observedAt = Math.round(sourceNow - age * 1000);
+      }
       const snapshot: Dump1090Snapshot = { aircraft, now };
       this.lastSnapshot = snapshot;
       this.status = { healthy: true, lastUpdated: now };
       this.emit('data', snapshot);
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
+      this.lastSnapshot = null;
       this.status = { healthy: false, lastError: error.message };
       this.emit('error', error);
     } finally {

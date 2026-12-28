@@ -1,0 +1,10 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "allowImportingTsExtensions": false,
+    "rootDir": "src",
+    "outDir": "dist-electron/runtime"
+  },
+  "include": ["src/backend/server.ts", "src/types/noble.d.ts"]
+}

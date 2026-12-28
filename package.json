@@ -1,0 +1,18 @@
+{
+  "name": "radioscanner-workspace",
+  "private": true,
+  "scripts": {
+    "dev": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run dev --",
+    "mock": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run mock --",
+    "backend": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run backend --",
+    "doctor": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run doctor --",
+    "lint": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run lint --",
+    "typecheck": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run typecheck --",
+    "test": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run test --",
+    "build": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run build --",
+    "build:win": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run build:win --",
+    "build:linux": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run build:linux --",
+    "build:backend": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run build:backend --",
+    "perf": "npm --prefix \"MobileSIGINT/OnTheGo Scanner\" run perf --"
+  }
+}

@@ -38,7 +38,7 @@ export interface PeakDetectorOptions {
   /** Percentile for noise estimation (default: 0.1 = 10th percentile) */
   noisePercentile?: number;
 
-  /** Exclude DC bin (bin 0) from detection (default: true) */
+  /** Exclude DC bin (center after FFT shift) from detection (default: true) */
   excludeDc?: boolean;
 }
 
@@ -71,7 +71,12 @@ export class PeakDetector {
   /**
    * Detect peaks in spectrum bins
    */
-  detectPeaks(bins: number[], startHz: number, binSizeHz: number): Peak[] {
+  detectPeaks(
+    bins: number[],
+    startHz: number,
+    binSizeHz: number,
+    range?: { fromHz: number; toHz: number },
+  ): Peak[] {
     if (bins.length < 3) {
       return [];
     }
@@ -79,11 +84,37 @@ export class PeakDetector {
     // Estimate noise floor
     const noiseFloor = this.estimateNoiseFloor(bins);
 
+    const center = Math.floor(bins.length / 2);
+    let threshold = this.minPower;
+    // For 8-bit I/Q, independent rounding errors contribute 2/12 counts
+    // squared. Allow as much again for one count peak-to-peak of uniform
+    // noise. The Hann window has an equivalent bandwidth of 1.5 bins.
+    const quietLimit = 10 * Math.log10((2 * 1.5) / (6 * 127.5 ** 2 * bins.length));
+    if (
+      bins.length >= 1024 &&
+      (this.noiseMethod === 'median' ? noiseFloor : this.medianNoiseFloor(bins)) < quietLimit
+    ) {
+      // A coherent rounding spur is bounded by half a count on each
+      // component. Require a resolved maximum, never a shoulder of DC.
+      const roundingLimit = 20 * Math.log10(Math.SQRT1_2 / 127.5);
+      const halfCount = 20 * Math.log10(0.5 / 127.5);
+      let strongest = -Infinity;
+      for (let i = 1; i < bins.length - 1; i++) {
+        if (i !== center && bins[i] > bins[i - 1] && bins[i] > bins[i + 1]) {
+          strongest = Math.max(strongest, bins[i]);
+        }
+      }
+      // A tone using just the two central ADC codes can itself fall below
+      // the complex rounding bound. Keep its fundamental above half a count.
+      if (strongest >= halfCount) {
+        threshold = Math.max(threshold, strongest >= roundingLimit ? roundingLimit : halfCount);
+      }
+    }
+
     // Find candidate peaks
     const candidates: Peak[] = [];
-    const startBin = this.excludeDc ? 1 : 0;
-
-    for (let i = startBin + 1; i < bins.length - 1; i++) {
+    for (let i = 1; i < bins.length - 1; i++) {
+      if (this.excludeDc && i === center) continue;
       const power = bins[i];
 
       // Check if local maximum
@@ -98,7 +129,7 @@ export class PeakDetector {
       }
 
       // Check absolute power
-      if (power < this.minPower) {
+      if (power < threshold) {
         continue;
       }
 
@@ -111,6 +142,7 @@ export class PeakDetector {
       }
 
       const frequency = startHz + i * binSizeHz;
+      if (range && (frequency < range.fromHz || frequency >= range.toHz)) continue;
 
       candidates.push({
         bin: i,
@@ -185,12 +217,12 @@ export class PeakDetector {
     let rightBin = peakBin;
 
     // Expand left
-    while (leftBin > 0 && bins[leftBin] > threshold) {
+    while (leftBin > 0 && bins[leftBin - 1] >= threshold) {
       leftBin--;
     }
 
     // Expand right
-    while (rightBin < bins.length - 1 && bins[rightBin] > threshold) {
+    while (rightBin < bins.length - 1 && bins[rightBin + 1] >= threshold) {
       rightBin++;
     }
 
@@ -219,11 +251,9 @@ export class PeakDetector {
       }
     }
 
-    // Clean old entries
-    for (const [freq, history] of this.peakHistory.entries()) {
-      if (history.length === 0) {
-        this.peakHistory.delete(freq);
-      }
+    for (const key of this.peakHistory.keys()) {
+      if (!peaks.some((peak) => Math.round(peak.frequency / 1000) === key))
+        this.peakHistory.delete(key);
     }
   }
 

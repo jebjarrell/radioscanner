@@ -20,6 +20,12 @@ declare module '@abandonware/noble' {
     advertisement?: PeripheralAdvertisement;
   }
 
+  export const state: string;
+  export function removeListener(event: 'stateChange', listener: (state: string) => void): void;
+  export function removeListener(
+    event: 'discover',
+    listener: (peripheral: Peripheral) => void,
+  ): void;
   export function on(event: 'stateChange', listener: (state: string) => void): void;
   export function on(event: 'discover', listener: (peripheral: Peripheral) => void): void;
   export function on(event: string, listener: (...args: unknown[]) => void): void;

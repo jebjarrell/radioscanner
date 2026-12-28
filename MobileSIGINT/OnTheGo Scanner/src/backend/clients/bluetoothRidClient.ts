@@ -72,6 +72,8 @@ interface DroneData {
 
 export class BluetoothRidClient {
   private scanning = false;
+  private readonly stateListener = (state: string) => this.handleStateChange(state);
+  private readonly discoverListener = (peripheral: Peripheral) => this.handleDiscovery(peripheral);
   private drones = new Map<string, DroneData>();
   private noble: typeof import('@abandonware/noble') | null = null;
   private readonly staleTimeout = 30000; // 30 seconds
@@ -81,33 +83,24 @@ export class BluetoothRidClient {
    * Start scanning for Bluetooth Remote ID broadcasts
    * Gracefully handles noble initialization failures
    */
+  isScanning() {
+    return this.scanning;
+  }
   async start(): Promise<void> {
-    if (this.scanning) {
-      return;
-    }
-
-    // Windows platform notification
-    if (process.platform === 'win32') {
-      console.log(
-        '[BluetoothRidClient] Windows detected - ensure Bluetooth adapter configured with Zadig (WinUSB driver)',
-      );
-    }
+    if (this.noble) return;
 
     try {
       // Dynamically import noble (may fail if Bluetooth not available). noble is
       // an optional native dependency that may not be installed, so its module
       // path is intentionally unresolved at lint time.
       // eslint-disable-next-line import/no-unresolved
-      this.noble = await import('@abandonware/noble');
+      const module = await import('@abandonware/noble');
+      this.noble = module.default ?? module;
 
       // Set up event handlers
-      this.noble.on('stateChange', (state: string) => {
-        this.handleStateChange(state);
-      });
-
-      this.noble.on('discover', (peripheral: Peripheral) => {
-        this.handleDiscovery(peripheral);
-      });
+      this.noble.on('stateChange', this.stateListener);
+      this.noble.on('discover', this.discoverListener);
+      if (this.noble.state === 'poweredOn') await this.startScanning();
 
       // Start cleanup timer
       this.cleanupTimer = setInterval(() => this.cleanupStale(), 10000);
@@ -115,12 +108,7 @@ export class BluetoothRidClient {
       console.log('[BluetoothRidClient] Initialized - waiting for Bluetooth to power on');
     } catch (error) {
       console.warn('[BluetoothRidClient] Failed to initialize Bluetooth:', error);
-      if (process.platform === 'win32') {
-        console.warn(
-          '[BluetoothRidClient] Windows requires: (1) windows-build-tools, (2) WinUSB driver via Zadig',
-        );
-        console.warn('[BluetoothRidClient] See WINDOWS_SETUP.md for detailed instructions');
-      }
+      this.stop();
       // Graceful degradation - continue without Bluetooth
     }
   }
@@ -134,10 +122,11 @@ export class BluetoothRidClient {
       this.cleanupTimer = null;
     }
 
-    if (this.noble && this.scanning) {
+    if (this.noble) {
       try {
-        this.noble.stopScanning();
-        this.noble.removeAllListeners();
+        this.noble.removeListener('stateChange', this.stateListener);
+        this.noble.removeListener('discover', this.discoverListener);
+        if (this.scanning) this.noble.stopScanning();
       } catch (error) {
         console.error('[BluetoothRidClient] Error stopping scan:', error);
       }
@@ -157,11 +146,12 @@ export class BluetoothRidClient {
 
     for (const drone of this.drones.values()) {
       // Only include drones with valid Basic ID
-      if (!drone.droneId) {
+      if (!drone.droneId || Date.now() - drone.lastSeen > this.staleTimeout) {
         continue;
       }
 
       detections.push({
+        source: 'bluetooth',
         droneId: drone.droneId,
         manufacturer: drone.manufacturer || null,
         model: null, // Not available in ASTM F3411
@@ -207,7 +197,12 @@ export class BluetoothRidClient {
     try {
       // Scan for Remote ID service UUID
       // allowDuplicates=true to get continuous updates
-      await this.noble.startScanningAsync([REMOTE_ID_SERVICE_UUID], true);
+      const adapter = this.noble;
+      await adapter.startScanningAsync([REMOTE_ID_SERVICE_UUID], true);
+      if (adapter !== this.noble || adapter.state !== 'poweredOn') {
+        adapter.stopScanning();
+        return;
+      }
       this.scanning = true;
       console.log('[BluetoothRidClient] Scanning for Remote ID broadcasts...');
     } catch (error) {

@@ -19,6 +19,9 @@ type KismetEvents = {
 };
 
 export class KismetClient extends TypedEventEmitter<KismetEvents> {
+  constructor(private readonly url = STATUS_URL) {
+    super();
+  }
   private timer: NodeJS.Timeout | null = null;
   private status: KismetStatus = { available: false, ridEnabled: false };
   private bleFallbackHandler: ((data: Buffer) => void) | null = null;
@@ -61,14 +64,14 @@ export class KismetClient extends TypedEventEmitter<KismetEvents> {
     const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
 
     try {
-      const res = await fetch(STATUS_URL, { method: 'GET', signal: controller.signal });
+      const res = await fetch(this.url, { method: 'GET', signal: controller.signal });
       const now = Date.now();
 
       if (!res.ok) {
         throw new Error(`kismet HTTP ${res.status}`);
       }
 
-      const status = { available: true, ridEnabled: true, lastChecked: now };
+      const status = { available: true, ridEnabled: false, lastChecked: now };
       this.status = status;
       this.emit('status', status);
     } catch (err) {

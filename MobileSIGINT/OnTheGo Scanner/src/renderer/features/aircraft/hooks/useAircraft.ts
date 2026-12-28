@@ -15,14 +15,15 @@ export const useAircraft = (): Aircraft[] => {
       return [];
     }
     const now = Date.now();
-    const { lat: originLat, lon: originLon } = userPosition;
 
     return telemetry.aircraft
       .map((item) => fromTelemetry(item, now))
       .filter((item): item is Aircraft => item !== null)
       .map((aircraft) => ({
         ...aircraft,
-        distance: haversineDistance(originLat, originLon, aircraft.lat, aircraft.lon),
+        distance: userPosition
+          ? haversineDistance(userPosition.lat, userPosition.lon, aircraft.lat, aircraft.lon)
+          : undefined,
       }));
   }, [telemetry?.aircraft, userPosition]);
 };

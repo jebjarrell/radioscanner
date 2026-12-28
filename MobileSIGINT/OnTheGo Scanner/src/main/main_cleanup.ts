@@ -1,8 +1,6 @@
 // main/cleanup.ts
 // Electron main-process cleanup utilities: register async cleanup and hook into quit signals.
 
-import { app } from 'electron';
-
 type MaybePromise = void | Promise<void>;
 type CleanupFn = () => MaybePromise;
 
@@ -33,18 +31,6 @@ function hardShutdown(signal?: string) {
     process.exit(0);
   });
 }
-
-app.on('before-quit', (e) => {
-  e.preventDefault(); // we will quit after cleanup
-  const done = () => {
-    app.exit(0);
-  };
-  const timeout = setTimeout(done, 4000);
-  runCleanup().finally(() => {
-    clearTimeout(timeout);
-    done();
-  });
-});
 
 process.on('SIGTERM', () => hardShutdown('SIGTERM'));
 process.on('SIGINT', () => hardShutdown('SIGINT'));

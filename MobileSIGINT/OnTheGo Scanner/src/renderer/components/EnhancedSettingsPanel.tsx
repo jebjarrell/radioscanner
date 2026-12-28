@@ -178,23 +178,7 @@ export const EnhancedSettingsPanel: React.FC<EnhancedSettingsPanelProps> = ({
               </p>
 
               <div className="settings-group">
-                <label className="settings-label">Backend Server</label>
-                <div className="settings-row">
-                  <input
-                    type="text"
-                    className="settings-input"
-                    placeholder="Host"
-                    value={getValue('services.backendHost')}
-                    onChange={(e) => handleChange('services.backendHost', e.target.value)}
-                  />
-                  <input
-                    type="number"
-                    className="settings-input settings-input--small"
-                    placeholder="Port"
-                    value={getValue('services.backendPort')}
-                    onChange={(e) => handleChange('services.backendPort', e.target.value)}
-                  />
-                </div>
+                <span className="settings-label">Desktop backend uses local launch settings</span>
               </div>
 
               <div className="settings-group">
@@ -364,17 +348,23 @@ export const EnhancedSettingsPanel: React.FC<EnhancedSettingsPanelProps> = ({
               </div>
 
               <div className="settings-group">
-                <label className="settings-label">Map Style</label>
-                <select
-                  className="settings-select"
-                  value={getValue('preferences.mapStyle')}
-                  onChange={(e) => handleChange('preferences.mapStyle', e.target.value)}
-                >
-                  <option value="demotiles">MapLibre Demo Tiles</option>
-                  <option value="osm">OpenStreetMap</option>
-                  <option value="dark">Dark Mode</option>
-                  <option value="satellite">Satellite</option>
-                </select>
+                {'onthego' in window ? (
+                  <span>Offline position plot. Geographic tiles are not bundled.</span>
+                ) : (
+                  <>
+                    <label className="settings-label">Map Style</label>
+                    <select
+                      className="settings-select"
+                      value={getValue('preferences.mapStyle')}
+                      onChange={(e) => handleChange('preferences.mapStyle', e.target.value)}
+                    >
+                      <option value="demotiles">MapLibre Demo Tiles</option>
+                      <option value="osm">OpenStreetMap</option>
+                      <option value="dark">Dark Mode</option>
+                      <option value="satellite">Satellite</option>
+                    </select>
+                  </>
+                )}
               </div>
 
               <div className="settings-group">
@@ -633,8 +623,8 @@ export const EnhancedSettingsPanel: React.FC<EnhancedSettingsPanelProps> = ({
                   <option value="disk">Disk-Backed (persists across restarts)</option>
                 </select>
                 <p className="settings-hint">
-                  In-memory is faster and leaves no session data on disk; disk-backed retains
-                  telemetry between runs.
+                  Applies after restart. Memory mode requires Save &amp; Quit to keep the session.
+                  Disk mode retains history until you archive it. Demo sessions always use memory.
                 </p>
               </div>
 

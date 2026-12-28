@@ -7,7 +7,7 @@
       "command": "bash",
       "args": ["./setup_v4.sh", "--dry-run"],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}/MobileSIGINT/OnTheGo Scanner"
       },
       "problemMatcher": []
     },
@@ -17,7 +17,7 @@
       "command": "bash",
       "args": ["./setup_v4.sh"],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}/MobileSIGINT/OnTheGo Scanner"
       },
       "problemMatcher": []
     },
@@ -27,7 +27,7 @@
       "command": "npm",
       "args": ["run", "doctor"],
       "options": {
-        "cwd": "${workspaceFolder}"
+        "cwd": "${workspaceFolder}/MobileSIGINT/OnTheGo Scanner"
       },
       "problemMatcher": []
     }

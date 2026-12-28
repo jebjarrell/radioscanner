@@ -26,6 +26,10 @@ export const MapContainer: React.FC = () => {
     mapPanelRef.current = new MapPanel(containerRef.current, {
       version,
       mapStyleId,
+      zoom: settings?.preferences.mapDefaultZoom,
+      center: settings
+        ? [settings.preferences.mapDefaultCenterLon, settings.preferences.mapDefaultCenterLat]
+        : undefined,
       onAircraftClick: (icao: string) => selectAircraft(icao),
       onDroneClick: (droneId: string) => selectDrone(droneId),
     });

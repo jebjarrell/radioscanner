@@ -15,7 +15,9 @@ interface ClientConfig {
 // Parse environment variables from Vite (import.meta.env)
 // These can be set via .env files or build-time configuration
 const BACKEND_HOST = import.meta.env.VITE_BACKEND_HOST || '127.0.0.1';
-const BACKEND_PORT = parseInt(import.meta.env.VITE_BACKEND_PORT || '3000', 10);
+const portOverride = (window as Window & { onthego?: { backendPort?: string } }).onthego
+  ?.backendPort;
+const BACKEND_PORT = parseInt(portOverride || import.meta.env.VITE_BACKEND_PORT || '3000', 10);
 
 /**
  * Client-side service configuration

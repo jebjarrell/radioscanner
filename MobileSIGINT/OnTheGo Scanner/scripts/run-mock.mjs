@@ -3,8 +3,7 @@ import { spawn } from 'node:child_process';
 import process from 'node:process';
 
 const childEnv = { ...process.env, USE_MOCK_DATA: 'true' };
-const npmCmd = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-const child = spawn(npmCmd, ['run', 'dev'], {
+const child = spawn(process.execPath, [process.env.npm_execpath, 'run', 'dev'], {
   stdio: 'inherit',
   env: childEnv,
 });

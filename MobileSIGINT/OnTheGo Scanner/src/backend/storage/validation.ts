@@ -9,9 +9,9 @@ export type AircraftRecord = {
   callsign: string | null;
   lat: number;
   lon: number;
-  altitude: number;
-  speed: number;
-  heading: number;
+  altitude: number | null;
+  speed: number | null;
+  heading: number | null;
   verticalRate: number | null;
   squawk: string | null;
 };
@@ -47,17 +47,13 @@ export function validateAircraft(record: AircraftRecord): AircraftRecord | null 
     return null;
   }
 
-  const altitude = Number.isFinite(record.altitude) ? Math.round(record.altitude) : 0;
-  const speed = Number.isFinite(record.speed) ? Math.round(record.speed) : 0;
-  const heading = Number.isFinite(record.heading) ? Math.round(record.heading) : 0;
-
+  if (Math.abs(record.lat) > 90 || Math.abs(record.lon) > 180 || !Number.isFinite(record.ts))
+    return null;
   return {
     ...record,
-    lat: clamp(record.lat, -90, 90),
-    lon: clamp(record.lon, -180, 180),
-    altitude: clamp(altitude, 0, 60_000),
-    speed: clamp(speed, 0, 1_000),
-    heading: clamp(heading, 0, 359),
+    altitude: Number.isFinite(record.altitude) ? record.altitude : null,
+    speed: Number.isFinite(record.speed) ? record.speed : null,
+    heading: Number.isFinite(record.heading) ? record.heading : null,
     verticalRate:
       record.verticalRate !== null && Number.isFinite(record.verticalRate)
         ? Math.round(record.verticalRate)

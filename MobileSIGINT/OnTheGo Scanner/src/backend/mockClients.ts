@@ -82,6 +82,7 @@ export class MockDump1090Client extends TypedEventEmitter<Dump1090Events> {
     this.populateAircraft();
     const now = Date.now();
     const aircraft = Array.from(this.aircraft.values()).map(toDumpAircraft);
+    for (const ac of aircraft) ac.observedAt = Math.round(now - (ac.seen ?? 0) * 1000);
     const snapshot: Dump1090Snapshot = { now, aircraft };
     this.lastSnapshot = snapshot;
     this.status = { healthy: true, lastUpdated: now };

@@ -59,6 +59,11 @@ export class SettingsDatabase {
       );
     `);
 
+    // Preserve a legacy disk preference before seeding the current defaults.
+    this.db.exec(`INSERT OR IGNORE INTO user_settings(key, value, updated_at)
+        SELECT 'session.storageMode', value, updated_at FROM user_settings
+        WHERE key='session_storage_mode' AND value IN ('memory','disk')`);
+
     const insertDefault = this.db.prepare(
       `INSERT OR IGNORE INTO user_settings (key, value, updated_at) VALUES (?, ?, strftime('%s','now')*1000)`,
     );

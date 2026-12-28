@@ -4,19 +4,15 @@ import { BACKEND_URL } from '../../config/client.js';
 import { useTelemetry } from '../contexts/TelemetryContext';
 import { useAircraft } from '../features/aircraft/hooks/useAircraft';
 import { useDrones } from '../features/drone/hooks/useDrones';
-import { RF_BANDS, RF_BAND_OPTIONS, type RfBandKey } from '../features/rf/bands';
+import {
+  determineSignalBand,
+  RF_BANDS,
+  RF_BAND_OPTIONS,
+  type RfBandKey,
+} from '../features/rf/bands';
 import { useSignals } from '../hooks/useSignals';
 
 const COMMERCIAL_REGEX = /^[A-Z]{3}\d{1,4}$/;
-
-const determineSignalBand = (frequencyMHz: number): string => {
-  if (frequencyMHz >= 118 && frequencyMHz <= 136) return 'Airband';
-  if (frequencyMHz >= 156 && frequencyMHz <= 162) return 'Marine';
-  if (frequencyMHz >= 160 && frequencyMHz <= 162) return 'Rail';
-  if (frequencyMHz >= 462 && frequencyMHz < 465) return 'GMRS';
-  if (frequencyMHz >= 465 && frequencyMHz <= 468) return 'FRS';
-  return 'Other';
-};
 
 export const DashboardCounters: React.FC = () => {
   const { telemetry } = useTelemetry();
@@ -25,15 +21,17 @@ export const DashboardCounters: React.FC = () => {
   const signals = useSignals();
 
   const [activeBand, setActiveBand] = useState<RfBandKey>('airband');
-  const [scanning, setScanning] = useState(false);
+  const scanning = !!telemetry?.signals.rtlTcpConnected;
+  const [error, setError] = useState('');
   const [scanBusy, setScanBusy] = useState(false);
 
   useEffect(() => {
-    const rtlOnline = telemetry?.signals?.rtlTcpConnected ?? false;
-    if (!rtlOnline) {
-      setScanning(false);
+    if (scanning) {
+      setError('');
+      const name = telemetry?.health.rtlTcp.band;
+      if (name && name in RF_BANDS) setActiveBand(name as RfBandKey);
     }
-  }, [telemetry?.signals?.rtlTcpConnected]);
+  }, [scanning, telemetry?.health.rtlTcp.band]);
 
   const now = Date.now();
 
@@ -51,7 +49,9 @@ export const DashboardCounters: React.FC = () => {
   });
   const droneBreakdown = Array.from(droneCounts.entries()).sort((a, b) => b[1] - a[1]);
 
-  const recentSignals = signals.filter((item) => now - item.ts <= 10_000);
+  const recentSignals = Array.from(
+    new Map(signals.filter((item) => now - item.ts <= 10000).map((s) => [s.frequency, s])).values(),
+  );
   const signalCounts = new Map<string, number>();
   recentSignals.forEach((signal) => {
     const band = determineSignalBand(signal.frequency);
@@ -61,13 +61,13 @@ export const DashboardCounters: React.FC = () => {
 
   const handleScanToggle = async () => {
     setScanBusy(true);
+    setError('');
     try {
       if (scanning) {
         const response = await fetch(`${BACKEND_URL}/api/scan/stop`, { method: 'POST' });
         if (!response.ok) {
           throw new Error(`Stop failed: ${response.status}`);
         }
-        setScanning(false);
       } else {
         const preset = RF_BANDS[activeBand];
         const response = await fetch(`${BACKEND_URL}/api/scan/start`, {
@@ -77,15 +77,15 @@ export const DashboardCounters: React.FC = () => {
             band: activeBand,
             centerHz: preset.centerHz,
             sampleRate: preset.sampleRate,
-            spanHz: preset.spanHz,
+            spanHz: preset.sampleRate,
           }),
         });
         if (!response.ok) {
           throw new Error(`Start failed: ${response.status}`);
         }
-        setScanning(true);
       }
     } catch (err) {
+      setError(err instanceof Error ? err.message : 'Scan failed');
       if (import.meta.env.DEV) {
         console.error('[rf] scan toggle failed', err);
       }
@@ -119,7 +119,9 @@ export const DashboardCounters: React.FC = () => {
           <span className="dashboard-card__metric">{recentDrones.length}</span>
         </header>
         {recentDrones.length === 0 ? (
-          <div className="dashboard-card__empty">No drones detected</div>
+          <div className="dashboard-card__empty">
+            {telemetry?.drone.ridAvailable ? 'No drones detected' : 'Detection unavailable'}
+          </div>
         ) : (
           <ul className="dashboard-card__breakdown">
             {droneBreakdown.map(([manufacturer, count]) => (
@@ -134,11 +136,13 @@ export const DashboardCounters: React.FC = () => {
 
       <section className="dashboard-card">
         <header className="dashboard-card__header">
-          <h3>RF Signals (last 10s)</h3>
+          <h3>Peak frequencies (10s)</h3>
           <span className="dashboard-card__metric">{recentSignals.length}</span>
         </header>
         {recentSignals.length === 0 ? (
-          <div className="dashboard-card__empty">No signals detected</div>
+          <div className="dashboard-card__empty">
+            {scanning ? 'No peaks detected' : 'Scan inactive'}
+          </div>
         ) : (
           <ul className="dashboard-card__breakdown">
             {signalBreakdown.map(([band, count]) => (
@@ -158,6 +162,7 @@ export const DashboardCounters: React.FC = () => {
         <div className="dashboard-card__control-row">
           <label htmlFor="dashboard-band">Active Band</label>
           <select
+            disabled={scanning || scanBusy}
             id="dashboard-band"
             value={activeBand}
             onChange={(event) => setActiveBand(event.target.value as RfBandKey)}
@@ -168,9 +173,16 @@ export const DashboardCounters: React.FC = () => {
               </option>
             ))}
           </select>
-          <button type="button" onClick={handleScanToggle} disabled={scanBusy}>
+          <button
+            type="button"
+            onClick={handleScanToggle}
+            disabled={scanBusy || telemetry?.mode !== 'live'}
+          >
             {scanning ? 'Stop Scan' : 'Start Scan'}
           </button>
+          {(error || telemetry?.health.rtlTcp.lastError) && (
+            <span role="alert">{error || telemetry?.health.rtlTcp.lastError}</span>
+          )}
         </div>
       </section>
     </div>

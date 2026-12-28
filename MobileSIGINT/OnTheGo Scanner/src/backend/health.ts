@@ -9,14 +9,9 @@ import { MAX_AIRCRAFT } from './constants.js';
 import { Dump1090Client, Dump1090Snapshot } from './dump1090Client.js';
 import { GpsClient, GpsStatus } from './gpsClient.js';
 import { KismetClient, KismetStatus } from './kismetClient.js';
-import {
-  MockDump1090Client,
-  MockGpsClient,
-  MockKismetClient,
-  MockRtlTcpClient,
-} from './mockClients.js';
-import { RtlTcpClient, RtlTcpStatus } from './rtlTcpClient.js';
-import { TelemetryBatcher, TelemetryRecord } from './storage/telemetryBatcher.js';
+import { MockDump1090Client, MockGpsClient, MockKismetClient } from './mockClients.js';
+import type { RtlTcpStatus } from './rtlTcpClient.js';
+import type { AppSettings } from './services/settingsParser.js';
 import { TypedEventEmitter } from './utils/typedEventEmitter.js';
 
 const TELEMETRY_INTERVAL_MS = 1_000;
@@ -31,11 +26,15 @@ export interface HealthSnapshot {
 }
 
 export interface TelemetryFrame {
+  persistent?: boolean;
+  recordingError?: string;
+  mode: 'live' | 'mock';
   timestamp: string;
   health: HealthSnapshot;
   aircraft: Dump1090Snapshot['aircraft'];
   drone: {
     ridAvailable: boolean;
+    bluetoothAvailable: boolean;
     detections: RemoteIdPayload[];
   };
   signals: {
@@ -46,38 +45,37 @@ export interface TelemetryFrame {
 
 interface HealthMonitorOptions {
   wsPort?: number;
+  radio?: { getStatus: () => RtlTcpStatus; retry: () => Promise<boolean> };
+  services?: AppSettings['services'];
   useMockData?: boolean;
   disableWebSocket?: boolean;
 }
 
 type HealthEvents = {
+  aircraft: (snapshot: Dump1090Snapshot) => void;
+  detections: (rows: RemoteIdPayload[]) => void;
   health: (snapshot: TelemetryFrame) => void;
   error: (err: Error) => void;
 };
 
 type DumpClient = Dump1090Client | MockDump1090Client;
-type RtlClient = RtlTcpClient | MockRtlTcpClient;
 type KismetLikeClient = KismetClient | MockKismetClient;
 type GpsLikeClient = GpsClient | MockGpsClient;
 
 export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
-  private readonly rtlTcp: RtlClient;
+  private readonly mock: boolean;
   private readonly dump1090: DumpClient;
   private readonly kismet: KismetLikeClient;
   private readonly kismetRidClient: KismetRidClient;
   private readonly bluetoothRidClient: BluetoothRidClient;
   private readonly gps: GpsLikeClient;
-  private readonly telemetryBatcher = new TelemetryBatcher<TelemetryRecord>((batch) =>
-    this.flushTelemetryBatch(batch),
-  );
-
   private wsServer: WebSocketServer | null = null;
   private telemetryTimer: NodeJS.Timeout | null = null;
   private lastDumpSnapshot: Dump1090Snapshot | null = null;
   private readonly wsPort: number;
   private readonly disableWebSocket: boolean;
 
-  constructor(options: HealthMonitorOptions = {}) {
+  constructor(private readonly options: HealthMonitorOptions = {}) {
     super();
     const useMockData =
       typeof options.useMockData === 'boolean'
@@ -86,8 +84,8 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
     this.disableWebSocket =
       typeof options.disableWebSocket === 'boolean' ? options.disableWebSocket : false;
     this.wsPort = typeof options.wsPort === 'number' ? options.wsPort : DEFAULT_WS_PORT;
-    const clients = useMockData ? createMockClients() : createRealClients();
-    this.rtlTcp = clients.rtlTcp;
+    this.mock = useMockData;
+    const clients = useMockData ? createMockClients() : createRealClients(options.services);
     this.dump1090 = clients.dump1090;
     this.kismet = clients.kismet;
     this.kismetRidClient = clients.kismetRidClient;
@@ -99,7 +97,8 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
   async start(): Promise<void> {
     await this.startClients();
     // Start Bluetooth scanning (gracefully handles failures)
-    await this.bluetoothRidClient.start();
+    if (!this.mock && !parseBooleanEnv(process.env.SCANNER_DISABLE_BLE))
+      await this.bluetoothRidClient.start();
     this.startTelemetryPipeline();
   }
 
@@ -113,9 +112,8 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
     this.dump1090.stop();
     this.kismet.stop();
     this.bluetoothRidClient.stop();
-    this.rtlTcp.stop().catch(() => undefined);
+
     this.gps.stop();
-    this.telemetryBatcher.dispose();
   }
 
   async getSnapshot(): Promise<TelemetryFrame> {
@@ -134,9 +132,7 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
     try {
       switch (normalized) {
         case 'rtlTcp':
-          await this.rtlTcp.stop();
-          await this.rtlTcp.start();
-          return true;
+          return this.options.radio ? await this.options.radio.retry() : false;
         case 'dump1090':
           this.dump1090.stop();
           this.dump1090.start();
@@ -161,38 +157,15 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
     }
   }
 
-  getGpsPosition(): {
-    lat: number | null;
-    lon: number | null;
-    fix: boolean;
-    timestamp: number;
-  } {
+  getGpsFix() {
     const status = this.gps.getStatus();
-    const fix = status.lastFix ?? null;
-    if (fix && typeof fix.lat === 'number' && typeof fix.lon === 'number') {
-      return {
-        lat: fix.lat,
-        lon: fix.lon,
-        fix: true,
-        timestamp: fix.timestamp,
-      };
-    }
-    return {
-      lat: null,
-      lon: null,
-      fix: false,
-      timestamp: Date.now(),
-    };
+    return status.connected ? (status.lastFix ?? null) : null;
   }
 
   private attachClientEvents(): void {
-    this.rtlTcp.on('banner', () => this.emitHealth());
-    this.rtlTcp.on('connected', () => this.emitHealth());
-    this.rtlTcp.on('disconnected', () => this.emitHealth());
-    this.rtlTcp.on('error', (err) => this.emit('error', err));
-
     this.dump1090.on('data', (snapshot) => {
       this.lastDumpSnapshot = snapshot;
+      this.emit('aircraft', snapshot);
       this.emitHealth();
     });
     this.dump1090.on('error', (err) => this.emit('error', err));
@@ -206,13 +179,6 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
   }
 
   private async startClients(): Promise<void> {
-    try {
-      await this.rtlTcp.start();
-    } catch (err) {
-      const error = err instanceof Error ? err : new Error(String(err));
-      this.emit('error', error);
-    }
-
     this.dump1090.start();
     this.kismet.start();
 
@@ -226,7 +192,7 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
 
   private startTelemetryPipeline(): void {
     if (!this.disableWebSocket && !this.wsServer) {
-      this.wsServer = new WebSocketServer({ port: this.wsPort });
+      this.wsServer = new WebSocketServer({ host: '127.0.0.1', port: this.wsPort });
 
       this.wsServer.on('connection', (socket) => {
         // Send initial telemetry frame asynchronously
@@ -244,48 +210,37 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
       return;
     }
 
-    this.telemetryTimer = setInterval(() => {
-      // Build telemetry frame asynchronously
-      void this.buildTelemetryFrame().then((frame) => {
-        const payload = JSON.stringify(frame);
-        if (this.wsServer) {
-          this.wsServer.clients.forEach((client) => {
-            if (client.readyState === client.OPEN) {
-              client.send(payload);
-            }
-          });
-        }
-        this.emit('health', frame);
-        this.telemetryBatcher.enqueue({
-          timestamp: frame.health.timestamp,
-          aircraftCount: frame.aircraft.length,
-          droneAvailable: frame.drone.ridAvailable,
-          rtlConnected: frame.signals.rtlTcpConnected,
-          gpsConnected: frame.signals.gpsConnected,
-        });
-      });
-    }, TELEMETRY_INTERVAL_MS);
+    this.telemetryTimer = setInterval(() => this.emitHealth(), TELEMETRY_INTERVAL_MS);
   }
 
+  private updating = false;
   private emitHealth(): void {
-    // Build telemetry frame asynchronously
-    void this.buildTelemetryFrame().then((frame) => {
-      if (this.wsServer) {
-        const payload = JSON.stringify(frame);
-        this.wsServer.clients.forEach((client) => {
-          if (client.readyState === client.OPEN) {
-            client.send(payload);
-          }
-        });
-      }
-      this.emit('health', frame);
-    });
+    if (this.updating || !this.telemetryTimer) return;
+    this.updating = true;
+    void this.buildTelemetryFrame()
+      .then((frame) => {
+        if (!this.telemetryTimer) return;
+        if (this.wsServer) {
+          const payload = JSON.stringify(frame);
+          for (const client of this.wsServer.clients)
+            if (client.readyState === client.OPEN) client.send(payload);
+        }
+        this.emit('health', frame);
+      })
+      .catch((err) => this.emit('error', err))
+      .finally(() => {
+        this.updating = false;
+      });
   }
 
   private async buildTelemetryFrame(): Promise<TelemetryFrame> {
-    const rtlStatus = this.rtlTcp.getStatus();
+    const kismetDrones = this.mock ? [] : await this.kismetRidClient.fetchRemoteId();
+    const rtlStatus = this.options.radio?.getStatus() ?? { connected: false };
     const rawDumpStatus = this.dump1090.getStatus();
-    const kismetStatus = this.kismet.getStatus();
+    const kismetStatus = {
+      ...this.kismet.getStatus(),
+      ridEnabled: !this.mock && this.kismetRidClient.available,
+    };
     const gpsStatus = this.gps.getStatus();
     const now = Date.now();
 
@@ -297,12 +252,7 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
         now - rawDumpStatus.lastUpdated < 5_000,
     };
 
-    const gpsDerived: GpsStatus = {
-      ...gpsStatus,
-      connected:
-        gpsStatus.connected && (!gpsStatus.lastChecked || now - gpsStatus.lastChecked < 10_000),
-    };
-
+    const gpsDerived = gpsStatus;
     const healthSnapshot: HealthSnapshot = {
       rtlTcp: rtlStatus,
       dump1090: dumpStatus,
@@ -313,26 +263,34 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
 
     const aircraft =
       this.lastDumpSnapshot?.aircraft ?? this.dump1090.getLastSnapshot()?.aircraft ?? [];
-    const limitedAircraft = aircraft.slice(0, MAX_AIRCRAFT);
+    const limitedAircraft = dumpStatus.healthy
+      ? aircraft
+          .filter((a) => typeof a.observedAt !== 'number' || now - a.observedAt <= 60000)
+          .slice(0, MAX_AIRCRAFT)
+      : [];
 
     // Fetch drone detections from multiple sources
-    const kismetDrones = await this.kismetRidClient.fetchRemoteId();
+
     const bluetoothDrones = this.bluetoothRidClient.getDetections();
 
     // Merge and deduplicate detections from both sources
-    const droneDetections = this.mergeDroneDetections([...kismetDrones, ...bluetoothDrones]);
+    const detections = [...kismetDrones, ...bluetoothDrones];
+    this.emit('detections', detections);
+    const droneDetections = this.mergeDroneDetections(detections);
 
     return {
+      mode: this.mock ? 'mock' : 'live',
       timestamp: new Date().toISOString(),
       health: healthSnapshot,
       aircraft: limitedAircraft,
       drone: {
-        ridAvailable: kismetStatus.ridEnabled,
+        ridAvailable: kismetStatus.ridEnabled || this.bluetoothRidClient.isScanning(),
+        bluetoothAvailable: this.bluetoothRidClient.isScanning(),
         detections: droneDetections,
       },
       signals: {
         rtlTcpConnected: rtlStatus.connected,
-        gpsConnected: gpsDerived.connected,
+        gpsConnected: gpsDerived.connected && !!gpsDerived.lastFix,
       },
     };
   }
@@ -352,7 +310,7 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
         map.set(drone.droneId, drone);
       } else {
         // Merge data - prefer Bluetooth (has operator location) over Wi-Fi
-        const merged: RemoteIdPayload = { ...existing };
+        const merged: RemoteIdPayload = { ...existing, source: 'merged' };
 
         // Prefer non-null values from either source
         if (drone.manufacturer && !merged.manufacturer) {
@@ -395,14 +353,6 @@ export class HealthMonitor extends TypedEventEmitter<HealthEvents> {
 
     return Array.from(map.values());
   }
-
-  private flushTelemetryBatch(batch: TelemetryRecord[]): void {
-    if (batch.length === 0) {
-      return;
-    }
-    // Placeholder for database insertion; batches are discarded after flush for now.
-    void batch;
-  }
 }
 
 function parseBooleanEnv(value: string | undefined): boolean {
@@ -413,26 +363,25 @@ function parseBooleanEnv(value: string | undefined): boolean {
   return ['1', 'true', 'yes', 'on'].includes(normalized);
 }
 
-function createRealClients(): {
-  rtlTcp: RtlTcpClient;
-  dump1090: Dump1090Client;
-  kismet: KismetClient;
-  kismetRidClient: KismetRidClient;
-  bluetoothRidClient: BluetoothRidClient;
-  gps: GpsClient;
-} {
+function createRealClients(services?: AppSettings['services']) {
+  const dumpHost = process.env.DUMP1090_HOST || services?.dump1090Host || '127.0.0.1';
+  const kismetHost = process.env.KISMET_HOST || services?.kismetHost || '127.0.0.1';
+  const dumpPort = Number(process.env.DUMP1090_PORT) || services?.dump1090Port || 8080;
+  const kismetPort = Number(process.env.KISMET_PORT) || services?.kismetPort || 2501;
+  const url = 'http://' + kismetHost + ':' + kismetPort;
   return {
-    rtlTcp: new RtlTcpClient(),
-    dump1090: new Dump1090Client(),
-    kismet: new KismetClient(),
-    kismetRidClient: new KismetRidClient(),
+    dump1090: new Dump1090Client('http://' + dumpHost + ':' + dumpPort + '/data/aircraft.json'),
+    kismet: new KismetClient(url + '/system/status.json'),
+    kismetRidClient: new KismetRidClient(url),
     bluetoothRidClient: new BluetoothRidClient(),
-    gps: new GpsClient(),
+    gps: new GpsClient(
+      process.env.GPSD_HOST || services?.gpsdHost,
+      Number(process.env.GPSD_PORT) || services?.gpsdPort,
+    ),
   };
 }
 
 function createMockClients(): {
-  rtlTcp: MockRtlTcpClient;
   dump1090: MockDump1090Client;
   kismet: MockKismetClient;
   kismetRidClient: KismetRidClient;
@@ -440,11 +389,10 @@ function createMockClients(): {
   gps: MockGpsClient;
 } {
   return {
-    rtlTcp: new MockRtlTcpClient(),
     dump1090: new MockDump1090Client(),
     kismet: new MockKismetClient(),
-    kismetRidClient: new KismetRidClient(), // Use real client for both (returns empty array on error)
-    bluetoothRidClient: new BluetoothRidClient(), // Use real client (gracefully handles BT unavailable)
+    kismetRidClient: new KismetRidClient(),
+    bluetoothRidClient: new BluetoothRidClient(),
     gps: new MockGpsClient(),
   };
 }

@@ -1,9 +1,10 @@
 import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 
-import { app, BrowserWindow, dialog, ipcMain, session, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, session, utilityProcess } from 'electron';
 
 import type { ServiceKey } from '../types/services.js';
 
@@ -32,7 +33,8 @@ const BACKEND_HEALTH_URL = `${BACKEND_BASE_URL}/health`;
 
 const RETRYABLE_SERVICES = new Set<ServiceKey>(['rtlTcp', 'dump1090', 'kismet', 'gps']);
 
-let backendProcess: ChildProcess | null = null;
+const saveToken = randomUUID();
+let backendProcess: ChildProcess | Electron.UtilityProcess | null = null;
 let backendStopping = false;
 let appQuitting = false;
 let quitHandling = false;
@@ -41,7 +43,7 @@ function getBackendCwd(): string {
   if (!app.isPackaged) {
     return path.join(__dirname, '..', '..');
   }
-  return app.getAppPath();
+  return app.getPath('userData');
 }
 
 async function startBackend(): Promise<void> {
@@ -49,20 +51,30 @@ async function startBackend(): Promise<void> {
     return;
   }
   const cwd = getBackendCwd();
-  const child = spawn('node', ['--import', 'tsx/esm', 'src/backend/server.ts'], {
-    cwd,
-    env: {
-      ...process.env,
-      BACKEND_PORT,
-      USE_MOCK_DATA: shouldUseMockData ? '1' : '0',
-    },
-    stdio: 'inherit',
-  });
-
+  const env = {
+    ...process.env,
+    BACKEND_HOST,
+    BACKEND_PORT,
+    SCANNER_DESKTOP: '1',
+    SESSION_SAVE_TOKEN: saveToken,
+    USE_MOCK_DATA: shouldUseMockData ? '1' : '0',
+  };
+  const child = app.isPackaged
+    ? utilityProcess.fork(path.join(__dirname, '../runtime/backend/server.js'), [], {
+        cwd,
+        env,
+        stdio: 'inherit',
+      })
+    : spawn('node', ['--import', 'tsx/esm', 'src/backend/server.ts'], {
+        cwd,
+        env,
+        stdio: 'inherit',
+        windowsHide: true,
+      });
   backendProcess = child;
   backendStopping = false;
 
-  child.once('exit', (code, signal) => {
+  const onExit = (code: number | null, signal?: string | null) => {
     const expectedShutdown = appQuitting || backendStopping;
     backendProcess = null;
     backendStopping = false;
@@ -78,26 +90,27 @@ async function startBackend(): Promise<void> {
       );
       app.quit();
     }
-  });
-
-  child.once('error', (err) => {
-    backendProcess = null;
-    backendStopping = false;
-    console.error('Failed to spawn backend process', err);
-  });
+  };
+  if ('exitCode' in child) child.once('exit', onExit);
+  else child.once('exit', onExit);
+  if ('exitCode' in child)
+    child.once('error', (err) => {
+      backendProcess = null;
+      backendStopping = false;
+      console.error('Failed to spawn backend process', err);
+    });
 }
 
 async function waitForBackendReady(timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (backendProcess && backendProcess.exitCode !== null) {
+    if (!backendProcess || ('exitCode' in backendProcess && backendProcess.exitCode !== null)) {
       throw new Error('Backend process exited before becoming ready.');
     }
     try {
       const response = await fetch(BACKEND_HEALTH_URL, { method: 'GET' });
-      if (response.ok) {
+      if (response.ok && ((await response.json()) as { pid?: number }).pid === backendProcess.pid)
         return;
-      }
     } catch {
       // retry
     }
@@ -108,7 +121,7 @@ async function waitForBackendReady(timeoutMs = 10_000): Promise<void> {
 
 async function stopBackend(): Promise<void> {
   const child = backendProcess;
-  if (!child || child.exitCode !== null || backendStopping) {
+  if (!child || ('exitCode' in child && child.exitCode !== null) || backendStopping) {
     return;
   }
 
@@ -122,16 +135,24 @@ async function stopBackend(): Promise<void> {
       resolve();
     };
 
-    child.once('exit', handleExit);
-    child.once('error', handleExit);
+    if ('exitCode' in child) {
+      child.once('exit', handleExit);
+      child.once('error', handleExit);
+    } else child.once('exit', handleExit);
 
     const forceKillTimer = setTimeout(() => {
-      if (child.exitCode === null) {
-        child.kill('SIGKILL');
-      }
-    }, 5_000);
-
-    child.kill('SIGTERM');
+      if ('exitCode' in child) child.kill('SIGKILL');
+      else child.kill();
+      resolve();
+    }, 5000);
+    void fetch(BACKEND_BASE_URL + '/api/session/shutdown', {
+      method: 'POST',
+      headers: { 'x-scanner-save': saveToken },
+    })
+      .then((response) => {
+        if (!response.ok) child.kill();
+      })
+      .catch(() => child.kill());
   });
 }
 
@@ -139,106 +160,104 @@ registerCleanup(async () => {
   await stopBackend();
 });
 
+async function confirmQuit(window: BrowserWindow): Promise<boolean> {
+  let message = 'Session status unavailable. Save before closing?';
+  try {
+    const response = await fetch(BACKEND_BASE_URL + '/api/stats', {
+      signal: AbortSignal.timeout(3000),
+    });
+    if (response.ok) {
+      const stats = (await response.json()) as {
+        aircraftCount: number;
+        droneCount: number;
+        signalCount: number;
+        recordingError?: string;
+      };
+      if (stats.aircraftCount + stats.droneCount + stats.signalCount === 0 && !stats.recordingError)
+        return true;
+      message = stats.recordingError
+        ? 'Recording errors occurred. Save the available rows?'
+        : 'Save this session before closing?';
+    }
+  } catch {
+    /* Ask even when stats cannot be read. */
+  }
+  const { response: choice } = await dialog.showMessageBox(window, {
+    type: 'question',
+    buttons: ['Save & Quit', 'Quit Without Saving', 'Cancel'],
+    defaultId: 0,
+    cancelId: 2,
+    title: 'Save Session Data?',
+    message,
+  });
+
+  if (choice === 2) {
+    return false;
+  }
+
+  if (choice === 0) {
+    const { filePath } = await dialog.showSaveDialog(window, {
+      title: 'Save Session Data',
+      defaultPath: path.join(
+        app.getPath('documents'),
+        'Radio-Scanner-Sessions',
+        `session_${Date.now()}.sqlite`,
+      ),
+      filters: [{ name: 'SQLite Database', extensions: ['sqlite', 'db'] }],
+    });
+    if (!filePath) {
+      return false;
+    }
+
+    try {
+      const response = await fetch(`${BACKEND_BASE_URL}/api/session/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-scanner-save': saveToken },
+        body: JSON.stringify({ path: filePath }),
+      });
+      if (!response.ok) {
+        throw new Error(
+          response.status === 409
+            ? 'Choose a new filename to preserve the existing session.'
+            : `Save failed with status ${response.status}`,
+        );
+      }
+    } catch (err) {
+      const { response: followUp } = await dialog.showMessageBox(window, {
+        type: 'error',
+        buttons: ['Quit Anyway', 'Cancel'],
+        defaultId: 1,
+        cancelId: 1,
+        title: 'Save Failed',
+        message: 'Failed to save session data.',
+        detail: err instanceof Error ? err.message : 'Unknown error',
+      });
+      if (followUp === 1) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
 app.on('before-quit', (event) => {
-  if (appQuitting) {
-    return;
-  }
+  if (appQuitting) return;
   event.preventDefault();
-  if (quitHandling) {
-    return;
-  }
+  if (quitHandling) return;
   quitHandling = true;
   void (async () => {
-    const window = BrowserWindow.getAllWindows()[0];
-    if (!window) {
-      appQuitting = true;
-      app.quit();
-      return;
-    }
-
-    let hasData = false;
     try {
-      const response = await fetch(`${BACKEND_BASE_URL}/api/stats`);
-      if (response.ok) {
-        const stats = (await response.json()) as {
-          aircraftCount?: number;
-          droneCount?: number;
-          signalCount?: number;
-        };
-        const { aircraftCount = 0, droneCount = 0, signalCount = 0 } = stats;
-        const total = aircraftCount + droneCount + signalCount;
-        hasData = total > 0;
-      }
-    } catch {
-      hasData = false;
-    }
-
-    if (!hasData) {
+      const window = BrowserWindow.getAllWindows()[0];
+      if (window && backendProcess && !(await confirmQuit(window))) return;
+      await stopBackend();
       appQuitting = true;
       app.quit();
+    } catch (error) {
+      dialog.showErrorBox('Could not close scanner', String(error));
+    } finally {
       quitHandling = false;
-      return;
     }
-
-    const { response: choice } = await dialog.showMessageBox(window, {
-      type: 'question',
-      buttons: ['Save & Quit', 'Quit Without Saving', 'Cancel'],
-      defaultId: 0,
-      cancelId: 2,
-      title: 'Save Session Data?',
-      message: 'You have unsaved session data.',
-      detail: 'Do you want to save before closing?',
-    });
-
-    if (choice === 2) {
-      quitHandling = false;
-      return;
-    }
-
-    if (choice === 0) {
-      const { filePath } = await dialog.showSaveDialog(window, {
-        title: 'Save Session Data',
-        defaultPath: path.join(
-          app.getPath('documents'),
-          'Radio-Scanner-Sessions',
-          `session_${Date.now()}.sqlite`,
-        ),
-        filters: [{ name: 'SQLite Database', extensions: ['sqlite', 'db'] }],
-      });
-      if (!filePath) {
-        quitHandling = false;
-        return;
-      }
-
-      try {
-        const response = await fetch(`${BACKEND_BASE_URL}/api/session/save`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ path: filePath }),
-        });
-        if (!response.ok) {
-          throw new Error(`Save failed with status ${response.status}`);
-        }
-      } catch (err) {
-        const { response: followUp } = await dialog.showMessageBox(window, {
-          type: 'error',
-          buttons: ['Quit Anyway', 'Cancel'],
-          defaultId: 1,
-          cancelId: 1,
-          title: 'Save Failed',
-          message: 'Failed to save session data.',
-          detail: err instanceof Error ? err.message : 'Unknown error',
-        });
-        if (followUp === 1) {
-          quitHandling = false;
-          return;
-        }
-      }
-    }
-
-    appQuitting = true;
-    app.quit();
-    quitHandling = false;
   })();
 });
 
@@ -269,10 +288,13 @@ const createWindow = async () => {
     }
   });
 
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
-    return { action: 'deny' };
+  mainWindow.on('close', (event) => {
+    if (!appQuitting) {
+      event.preventDefault();
+      if (!quitHandling) app.quit();
+    }
   });
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   if (isDev && process.env.VITE_DEV_SERVER_URL) {
     await mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL);

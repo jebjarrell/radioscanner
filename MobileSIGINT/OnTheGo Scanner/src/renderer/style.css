@@ -958,7 +958,7 @@ body {
 .rf-controls label {
   min-width: 120px;
   font-weight: 600;
-  color: #34495e;
+  color: #cbd5e1;
 }
 
 .rf-controls input,
@@ -988,6 +988,34 @@ body {
   font-size: 0.85rem;
   color: #e67e22;
 }
+
+.rf-coverage, .rf-controls__range {
+  font-size: 0.82rem;
+  color: #cbd5e1;
+  font-variant-numeric: tabular-nums;
+  margin: 0.5rem 0;
+}
+
+.rf-coverage {
+  padding: 0.75rem;
+  border-radius: 0.6rem;
+  background: #0f1b30;
+}
+
+.rf-coverage__strip {
+  display: flex;
+  gap: 2px;
+  height: 9px;
+  margin: 0.5rem 0;
+}
+
+.rf-coverage__strip span { flex-basis: 0; border-radius: 2px; }
+.rf-coverage__strip .pending { background: #475569; }
+.rf-coverage__strip .sampled { background: #2dd4bf; }
+.rf-coverage__strip .active { background: #fbbf24; }
+.rf-coverage summary { cursor: pointer; margin-top: 0.4rem; color: #93c5fd; }
+.rf-coverage ul { padding: 0; max-height: 10rem; overflow: auto; margin-bottom: 0; }
+.rf-coverage li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.25rem; padding: 0.25rem 0; }
 
 .rf-panel canvas {
   width: 100%;

@@ -11,16 +11,17 @@ import type { WebSocket } from 'ws';
 import { z } from 'zod';
 
 import { BACKEND_CONFIG } from '../config/index.js';
+import { RF_BANDS, isRfBand } from '../types/rf.js';
 
 import { HealthMonitor, TelemetryFrame } from './health.js';
 import type { SpectrumFrame } from './sdr/psdEngine.js';
 import { RfController } from './sdr/rfController.js';
 import { parseSettings, requiresRestart } from './services/settingsParser.js';
 import { AircraftDatabase } from './storage/aircraftDb.js';
-import { sessionDb, settingsDb as settingsConnection } from './storage/db.js';
+import { mockMode, sessionDb, settingsDb as settingsConnection } from './storage/db.js';
+import { DroneDatabase } from './storage/droneDb.js';
 import { SettingsDatabase } from './storage/settingsDb.js';
 import { SignalDatabase } from './storage/signalDb.js';
-import { TelemetryBatcher } from './storage/telemetryBatcher.js';
 import { ICAO, clamp, validateAircraft, type AircraftRecord } from './storage/validation.js';
 
 const BACKEND_HOST = BACKEND_CONFIG.host;
@@ -34,10 +35,17 @@ type RfSpectrumPayload = SpectrumFrame & {
 };
 
 const ScanStartSchema = z.object({
+  sweep: z.boolean().optional(),
   band: z.string().min(1).optional(),
-  centerHz: z.number().int().positive().optional(),
-  sampleRate: z.number().int().positive().optional(),
-  gain: z.union([z.literal('auto'), z.number().int().min(0)]).optional(),
+  centerHz: z.number().int().positive().max(0xffffffff).optional(),
+  sampleRate: z
+    .number()
+    .int()
+    .min(225001)
+    .max(3200000)
+    .refine((v) => v <= 300000 || v > 900000)
+    .optional(),
+  gain: z.union([z.literal('auto'), z.number().int().min(0).max(100)]).optional(),
   spanHz: z.number().int().positive().optional(),
 });
 
@@ -49,12 +57,6 @@ const SettingsSchema = z.object({
   key: z.string().min(1),
   value: z.string().optional(),
 });
-
-function parseBooleanEnv(value: string | undefined): boolean {
-  if (!value) return false;
-  const normalized = value.trim().toLowerCase();
-  return normalized === '1' || normalized === 'true' || normalized === 'yes' || normalized === 'on';
-}
 
 function normalizeHeading(value: number): number {
   const normalized = ((Math.round(value) % 360) + 360) % 360;
@@ -113,13 +115,6 @@ function sanitizeAircraft(entry: TelemetryFrame['aircraft'][number]) {
   return result;
 }
 
-function extractNumber(source: unknown, fallback = 0): number {
-  if (typeof source === 'number' && Number.isFinite(source)) {
-    return source;
-  }
-  return fallback;
-}
-
 function toAircraftRecord(
   entry: TelemetryFrame['aircraft'][number],
   timestamp: number,
@@ -141,13 +136,13 @@ function toAircraftRecord(
       ? recordProps.gs
       : typeof recordProps.speed === 'number'
         ? recordProps.speed
-        : 0;
+        : null;
   const heading =
     typeof recordProps.track === 'number'
       ? recordProps.track
       : typeof recordProps.heading === 'number'
         ? recordProps.heading
-        : 0;
+        : null;
 
   let verticalRate: number | null = null;
   if (typeof recordProps.baro_rate === 'number') {
@@ -165,15 +160,15 @@ function toAircraftRecord(
     typeof entry.flight === 'string' && entry.flight.trim().length > 0 ? entry.flight.trim() : null;
 
   return {
-    ts: timestamp,
+    ts: entry.observedAt ?? timestamp,
     icao,
     callsign,
     lat,
     lon,
-    altitude: extractNumber(entry.alt_baro, 0),
-    speed: extractNumber(speed, 0),
-    heading: extractNumber(heading, 0),
-    verticalRate: verticalRate !== null ? extractNumber(verticalRate, 0) : null,
+    altitude: entry.alt_baro ?? null,
+    speed,
+    heading,
+    verticalRate,
     squawk,
   };
 }
@@ -188,11 +183,15 @@ async function buildServer(): Promise<FastifyInstance> {
         cb(null, true);
         return;
       }
-      const allowedHosts = [BACKEND_HOST, 'localhost'];
+      const allowed = [
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:4173',
+        'http://127.0.0.1:4173',
+      ];
       if (
-        allowedHosts.some(
-          (host) => origin.startsWith(`http://${host}`) || origin.startsWith(`https://${host}`),
-        )
+        allowed.includes(origin) ||
+        (process.env.SCANNER_DESKTOP === '1' && (origin === 'null' || origin === 'file://'))
       ) {
         cb(null, true);
         return;
@@ -203,13 +202,27 @@ async function buildServer(): Promise<FastifyInstance> {
 
   await server.register(websocket);
 
-  const healthMonitor = new HealthMonitor({
-    useMockData: parseBooleanEnv(process.env.USE_MOCK_DATA),
+  const settingsDb = new SettingsDatabase(settingsConnection);
+  const { services } = parseSettings(settingsDb.getAll());
+  const signalDb = new SignalDatabase(sessionDb);
+  const rfController: RfController = new RfController(
+    signalDb,
+    {
+      host: process.env.RTL_TCP_HOST || services.rtlTcpHost,
+      port: Number(process.env.RTL_TCP_PORT) || services.rtlTcpPort,
+    },
+    () => healthMonitor.getGpsFix(),
+  );
+  const healthMonitor: HealthMonitor = new HealthMonitor({
+    services,
+    radio: rfController,
+    useMockData: mockMode,
     disableWebSocket: true,
   });
 
   // Initialize with empty frame, will be populated after start
   let latestFrame: TelemetryFrame = {
+    mode: mockMode ? 'mock' : 'live',
     timestamp: new Date().toISOString(),
     health: {
       rtlTcp: { connected: false },
@@ -219,7 +232,7 @@ async function buildServer(): Promise<FastifyInstance> {
       timestamp: Date.now(),
     },
     aircraft: [],
-    drone: { ridAvailable: false, detections: [] },
+    drone: { ridAvailable: false, bluetoothAvailable: false, detections: [] },
     signals: { rtlTcpConnected: false, gpsConnected: false },
   };
   const clients = new Set<WebSocket>();
@@ -228,36 +241,41 @@ async function buildServer(): Promise<FastifyInstance> {
   let lastProcessedTimestamp = 0;
   let latestRfFrame: RfSpectrumPayload | null = null;
 
-  const aircraftDb = new AircraftDatabase(sessionDb);
-  const signalDb = new SignalDatabase(sessionDb);
-  const settingsDb = new SettingsDatabase(settingsConnection);
-  const rfController = new RfController(signalDb);
-  const aircraftBatcher = new TelemetryBatcher<AircraftRecord>(
-    (batch) => {
-      const valid = batch
-        .map((record) => validateAircraft(record))
-        .filter((record): record is AircraftRecord => record !== null);
-      if (valid.length) {
-        aircraftDb.insertBatch(valid);
-      }
-    },
-    100,
-    5_000,
+  const aircraftDb = new AircraftDatabase(sessionDb, mockMode ? 'mock' : 'live');
+  const droneDb = new DroneDatabase(sessionDb);
+  let recordingError: string | undefined;
+  // Capture observations at the source. Display limits, refresh intervals and
+  // the map's combined view of drone feeds must never determine what is saved.
+  function record(update: () => void) {
+    if (shuttingDown) return;
+    try {
+      update();
+    } catch (error) {
+      recordingError = String(error);
+      console.error('[recording]', error);
+    }
+  }
+  healthMonitor.on('aircraft', ({ aircraft, now }) =>
+    record(() => {
+      const rows = aircraft
+        .map((a) => toAircraftRecord(a, now))
+        .filter((r): r is AircraftRecord => r !== null)
+        .map(validateAircraft)
+        .filter((r): r is AircraftRecord => r !== null);
+      aircraftDb.insertBatch(rows);
+    }),
   );
+  healthMonitor.on('detections', (rows) => record(() => droneDb.insertBatch(rows)));
+  rfController.on('recordingError', (error) => {
+    recordingError = String(error);
+  });
 
-  const queueAircraftFromFrame = (frame: TelemetryFrame) => {
-    const frameTimestamp = frame.health?.timestamp ?? Date.now();
-    if (frameTimestamp <= lastProcessedTimestamp) {
-      return;
-    }
-    lastProcessedTimestamp = frameTimestamp;
-    const processedAt = Date.now();
-    for (const aircraft of frame.aircraft ?? []) {
-      const record = toAircraftRecord(aircraft, processedAt);
-      if (record) {
-        aircraftBatcher.enqueue(record);
-      }
-    }
+  const recordFrame = (frame: TelemetryFrame) => {
+    if (shuttingDown || frame.health.timestamp < lastProcessedTimestamp) return;
+    latestFrame = frame;
+    lastProcessedTimestamp = frame.health.timestamp;
+    frame.recordingError = recordingError;
+    frame.persistent = !sessionDb.memory;
   };
 
   /**
@@ -287,8 +305,7 @@ async function buildServer(): Promise<FastifyInstance> {
   initializeSettings();
 
   healthMonitor.on('health', (frame) => {
-    latestFrame = frame;
-    queueAircraftFromFrame(frame);
+    recordFrame(frame);
   });
 
   healthMonitor.on('error', (err) => {
@@ -299,8 +316,7 @@ async function buildServer(): Promise<FastifyInstance> {
 
   await healthMonitor.start();
   const snapshot = await healthMonitor.getSnapshot();
-  latestFrame = snapshot;
-  queueAircraftFromFrame(snapshot);
+  recordFrame(snapshot);
 
   const sendToClients = (payload: string) => {
     for (const client of clients) {
@@ -324,8 +340,17 @@ async function buildServer(): Promise<FastifyInstance> {
     }
   };
 
+  const telemetry = () => {
+    const rtlTcp = rfController.getStatus();
+    return {
+      ...latestFrame,
+      health: { ...latestFrame.health, rtlTcp },
+      signals: { ...latestFrame.signals, rtlTcpConnected: rtlTcp.connected },
+    };
+  };
+
   const broadcast = () => {
-    const payload = JSON.stringify(latestFrame);
+    const payload = JSON.stringify(telemetry());
     sendToClients(payload);
   };
 
@@ -345,6 +370,12 @@ async function buildServer(): Promise<FastifyInstance> {
     }
   });
 
+  // Clear stale spectra for open and reconnecting clients, including on retry.
+  rfController.on('reset', () => {
+    latestRfFrame = null;
+    broadcast();
+  });
+
   rfController.on('disconnect', () => {
     if (process.env.NODE_ENV !== 'production') {
       console.warn('[backend][rf-controller] rtl_tcp disconnected');
@@ -354,7 +385,7 @@ async function buildServer(): Promise<FastifyInstance> {
   server.get('/ws', { websocket: true }, (socket: WebSocket) => {
     clients.add(socket);
     try {
-      socket.send(JSON.stringify(latestFrame));
+      socket.send(JSON.stringify(telemetry()));
       if (latestRfFrame) {
         socket.send(JSON.stringify({ type: 'rf_spectrum', payload: latestRfFrame }));
       }
@@ -373,7 +404,9 @@ async function buildServer(): Promise<FastifyInstance> {
   server.get('/health', async (_request, reply) => {
     const snapshot = latestFrame.health;
     reply.send({
-      sdr: { ...snapshot.rtlTcp },
+      pid: process.pid,
+      mode: latestFrame.mode,
+      sdr: rfController.getStatus(),
       gps: { ...snapshot.gps },
       adsb: { ...snapshot.dump1090 },
       kismet: { ...snapshot.kismet },
@@ -400,14 +433,7 @@ async function buildServer(): Promise<FastifyInstance> {
   });
   server.get('/api/export/drone/:droneId', async (request, reply) => {
     const { droneId } = request.params as { droneId: string };
-    const drones = latestFrame.drone.detections;
-    const drone = drones.find((entry) => entry.droneId === droneId);
-    const header =
-      'DroneId,Manufacturer,Model,DroneLat,DroneLon,DroneAltitude,OperatorLat,OperatorLon,Speed,Heading,LastSeen\n';
-    const row = drone
-      ? `${drone.droneId},${drone.manufacturer ?? ''},${drone.model ?? ''},${drone.droneLat ?? ''},${drone.droneLon ?? ''},${drone.droneAltitude ?? ''},${drone.operatorLat ?? ''},${drone.operatorLon ?? ''},${drone.speed ?? ''},${drone.heading ?? ''},${new Date(drone.lastSeen ?? Date.now()).toISOString()}\n`
-      : '';
-    const csv = header + row;
+    const csv = droneDb.exportToCsv(undefined, undefined, droneId);
     reply.header('Content-Type', 'text/csv');
     reply.header(
       'Content-Disposition',
@@ -416,27 +442,32 @@ async function buildServer(): Promise<FastifyInstance> {
     return csv;
   });
 
-  server.get('/api/signals', async (_request, reply) => {
-    reply.send({ signals: signalDb.getRecent(200) });
+  server.get('/api/signals', async (request, reply) => {
+    const active = (request.query as { active?: string }).active === '1';
+    reply.send({ signals: active ? signalDb.getActive(Date.now()) : signalDb.getRecent(200) });
   });
 
   server.post('/api/session/save', async (request, reply) => {
+    if (
+      !process.env.SESSION_SAVE_TOKEN ||
+      request.headers['x-scanner-save'] !== process.env.SESSION_SAVE_TOKEN
+    ) {
+      return reply.code(403).send({ error: 'Save requires the desktop session' });
+    }
     const { path: targetPath } = (request.body ?? {}) as { path?: string };
-    if (!targetPath) {
+    if (
+      typeof targetPath !== 'string' ||
+      !path.isAbsolute(targetPath) ||
+      !/\.(sqlite|db)$/i.test(targetPath)
+    ) {
       reply.code(400).send({ error: 'Missing path' });
       return;
     }
 
     try {
-      try {
-        aircraftBatcher.flush();
-      } catch (err) {
-        if (process.env.NODE_ENV !== 'production') {
-          console.warn('[session/save] failed to flush aircraft batcher', err);
-        }
-      }
-
       const resolvedPath = path.resolve(targetPath);
+      if (fs.existsSync(resolvedPath))
+        return reply.code(409).send({ error: 'Choose a new session filename' });
       fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
 
       await sessionDb.backup(resolvedPath);
@@ -452,7 +483,9 @@ async function buildServer(): Promise<FastifyInstance> {
 
   server.get('/api/stats', async () => ({
     aircraftCount: aircraftDb.getCount(),
-    droneCount: latestFrame.drone.detections.length,
+    droneCount: droneDb.getCount(),
+    recordingError,
+    mode: mockMode ? 'mock' : 'live',
     signalCount: signalDb.getCount(),
   }));
 
@@ -506,6 +539,10 @@ async function buildServer(): Promise<FastifyInstance> {
 
   // Test service connection
   server.post('/api/settings/test-connection', async (request, reply) => {
+    if (mockMode)
+      return reply
+        .code(409)
+        .send({ success: false, message: 'Device checks disabled in demo mode' });
     const body = request.body as {
       service?: 'dump1090' | 'kismet' | 'rtlTcp' | 'gpsd';
       host?: string;
@@ -576,6 +613,10 @@ async function buildServer(): Promise<FastifyInstance> {
   });
 
   server.post('/api/scan/start', async (request, reply) => {
+    if (mockMode)
+      return reply
+        .code(409)
+        .send({ success: false, message: 'Radio acquisition is disabled in demo mode' });
     const parseResult = ScanStartSchema.safeParse(request.body ?? {});
     if (!parseResult.success) {
       reply.code(400).send({
@@ -585,8 +626,23 @@ async function buildServer(): Promise<FastifyInstance> {
       });
       return;
     }
+    const { sweep, band, centerHz, spanHz } = parseResult.data;
+    const preset = isRfBand(band) ? RF_BANDS[band] : undefined;
+    const sampleRate = parseResult.data.sampleRate ?? preset?.sampleRate ?? 2048000;
+    if (
+      sweep &&
+      (!preset ||
+        sampleRate !== preset.sampleRate ||
+        (centerHz !== undefined && centerHz !== preset.centerHz))
+    )
+      return reply
+        .code(400)
+        .send({ success: false, message: 'Sweeps require a known band and its preset settings' });
+    if (spanHz !== undefined && spanHz !== sampleRate)
+      return reply.code(400).send({ success: false, message: 'Span must match sample rate' });
     try {
       await rfController.start(parseResult.data);
+      broadcast();
       reply.send({ success: true, message: 'RF scanning started' });
     } catch (err) {
       const error = err instanceof Error ? err : new Error(String(err));
@@ -596,7 +652,6 @@ async function buildServer(): Promise<FastifyInstance> {
 
   server.post('/api/scan/stop', async (_request, reply) => {
     await rfController.stop();
-    latestRfFrame = null;
     reply.send({ success: true });
   });
 
@@ -613,6 +668,11 @@ async function buildServer(): Promise<FastifyInstance> {
     const normalizedStart = Number.isFinite(start ?? NaN) ? start : undefined;
     const normalizedEnd = Number.isFinite(end ?? NaN) ? end : undefined;
 
+    if (query.table === 'drones') {
+      reply.header('Content-Type', 'text/csv');
+      reply.header('Content-Disposition', 'attachment; filename="drones_' + Date.now() + '.csv"');
+      return droneDb.exportToCsv(normalizedStart, normalizedEnd);
+    }
     if (query.table === 'aircraft') {
       const csv = aircraftDb.exportToCsv(normalizedStart, normalizedEnd);
       reply.header('Content-Type', 'text/csv');
@@ -635,6 +695,7 @@ async function buildServer(): Promise<FastifyInstance> {
       return;
     }
     const success = await healthMonitor.retry(parseResult.data.service);
+    if (parseResult.data.service.trim() === 'rtlTcp') broadcast();
     reply.send({ success });
   });
 
@@ -665,14 +726,6 @@ async function buildServer(): Promise<FastifyInstance> {
       }
     }
     clients.clear();
-
-    try {
-      aircraftBatcher.dispose();
-    } catch (err) {
-      if (process.env.NODE_ENV !== 'production') {
-        console.error('[backend] batcher dispose error', err);
-      }
-    }
 
     try {
       await server.close();
@@ -718,6 +771,16 @@ async function buildServer(): Promise<FastifyInstance> {
     }
     process.exit(code);
   };
+
+  server.post('/api/session/shutdown', async (request, reply) => {
+    if (
+      !process.env.SESSION_SAVE_TOKEN ||
+      request.headers['x-scanner-save'] !== process.env.SESSION_SAVE_TOKEN
+    )
+      return reply.code(403).send();
+    reply.raw.once('finish', () => void shutdown('desktop'));
+    return { success: true };
+  });
 
   process.on('SIGTERM', () => {
     void shutdown('SIGTERM');

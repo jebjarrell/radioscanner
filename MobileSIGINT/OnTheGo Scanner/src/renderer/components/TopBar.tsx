@@ -20,7 +20,7 @@ const STATUS_LABELS = [
   },
   {
     key: 'GPS',
-    predicate: (t: ReturnType<typeof useTelemetry>['telemetry']) => !!t?.health?.gps?.connected,
+    predicate: (t: ReturnType<typeof useTelemetry>['telemetry']) => !!t?.health?.gps?.lastFix,
   },
 ] as const;
 
@@ -36,8 +36,13 @@ export const TopBar: React.FC = () => {
           <div
             className={`connection-pill ${connected ? 'connection-pill--online' : 'connection-pill--offline'}`}
           >
-            {connected ? 'Telemetry Connected' : 'Telemetry Offline'}
+            {telemetry?.mode === 'mock'
+              ? 'DEMO - simulated data'
+              : connected
+                ? 'Telemetry Connected'
+                : 'Telemetry Offline'}
           </div>
+          {telemetry?.recordingError && <span role="alert">Recording failed. Check storage.</span>}
           <div className="service-status">
             {STATUS_LABELS.map(({ key, predicate }) => {
               const ok = predicate(telemetry);

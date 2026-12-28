@@ -15,7 +15,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { RfSpectrumFrame } from '../../hooks/useRfStream';
-import { formatFrequency, formatPower } from '../../utils/frequency';
+import { formatFrequency, formatPower, frequencyTicks } from '../../utils/frequency';
 
 interface Props {
   frame: RfSpectrumFrame | null;
@@ -24,7 +24,7 @@ interface Props {
 const MIN_DB = -100;
 const MAX_DB = 0;
 const PEAK_LABEL_COUNT = 5;
-const PEAK_LABEL_MIN_GAP_PX = 42;
+const PEAK_LABEL_MIN_GAP_PX = 78;
 
 const clampDb = (value: number): number => Math.max(MIN_DB, Math.min(MAX_DB, value));
 
@@ -195,20 +195,13 @@ export const EnhancedRfSpectrum: React.FC<Props> = ({ frame }) => {
     h: number,
     marginBottom: number,
   ) => {
-    const startHz = currentFrame.startHz;
-    const endHz = currentFrame.startHz + currentFrame.bins.length * currentFrame.binSizeHz;
-
     ctx.fillStyle = '#aaa';
     ctx.font = '10px monospace';
-    ctx.textAlign = 'center';
-
-    // Label count adapts to width so ~80px-wide labels never overlap
-    const divisions = Math.max(2, Math.min(5, Math.floor(w / 85)));
-    for (let i = 0; i <= divisions; i++) {
-      const freq = startHz + (i / divisions) * (endHz - startHz);
-      const xPos = x + (i / divisions) * w;
-      ctx.fillText(formatFrequency(freq), xPos, y + h + 18);
+    for (const { label, fraction, align } of frequencyTicks(currentFrame, w)) {
+      ctx.textAlign = align;
+      ctx.fillText(label, x + fraction * w, y + h + 18);
     }
+    ctx.textAlign = 'center';
 
     // Axis label
     ctx.fillText('Frequency', x + w / 2, y + h + marginBottom - 2);
@@ -313,12 +306,12 @@ export const EnhancedRfSpectrum: React.FC<Props> = ({ frame }) => {
 
       if (index >= PEAK_LABEL_COUNT) return;
 
-      // Skip the label if it would collide with an already-drawn one
-      if (labeledXs.some((lx) => Math.abs(lx - xPos) < PEAK_LABEL_MIN_GAP_PX)) return;
-      labeledXs.push(xPos);
-
-      // Clamp the label x so text stays inside the plot area
-      const labelX = Math.max(x + 25, Math.min(x + w - 25, xPos));
+      // Leave room for 467.5625 MHz at either edge. Check for overlap
+      // after clamping so labels sharing the same edge do not collide.
+      const margin = Math.min(PEAK_LABEL_MIN_GAP_PX / 2, w / 2);
+      const labelX = Math.max(x + margin, Math.min(x + w - margin, xPos));
+      if (labeledXs.some((lx) => Math.abs(lx - labelX) < PEAK_LABEL_MIN_GAP_PX)) return;
+      labeledXs.push(labelX);
       const labelY = Math.max(y + 22, yPos - 10);
 
       ctx.save();

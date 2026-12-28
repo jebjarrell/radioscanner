@@ -13,23 +13,22 @@
 import React, { useEffect, useRef } from 'react';
 
 import type { RfSpectrumFrame } from '../../hooks/useRfStream';
-import { useSettings } from '../../hooks/useSettings';
-import { formatFrequency } from '../../utils/frequency';
+import { frequencyTicks } from '../../utils/frequency';
 import { WaterfallCanvas } from '../../waterfall/WaterfallCanvas';
 
 interface Props {
   frame: RfSpectrumFrame | null;
+  maxRows: number;
 }
 
 // Display range in dBFS; must stay in sync with the colorbar labels below.
 const MIN_DB = -100;
 const MAX_DB = 0;
 
-export const EnhancedRfWaterfall: React.FC<Props> = ({ frame }) => {
+export const EnhancedRfWaterfall: React.FC<Props> = ({ frame, maxRows }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const waterfallRef = useRef<WaterfallCanvas | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const { settings } = useSettings();
 
   // Initialize WaterfallCanvas
   useEffect(() => {
@@ -39,9 +38,6 @@ export const EnhancedRfWaterfall: React.FC<Props> = ({ frame }) => {
     }
 
     try {
-      // Get maxRows from settings, default to 100
-      const maxRows = settings?.performance?.waterfallMaxRows ?? 100;
-
       // Create waterfall with custom color palette. The normalization range is
       // pinned to the dBFS display range (log10 of linear magnitude = dB / 10)
       // so the colorbar stays truthful and contrast is stable over time.
@@ -67,7 +63,7 @@ export const EnhancedRfWaterfall: React.FC<Props> = ({ frame }) => {
         waterfallRef.current = null;
       }
     };
-  }, [settings?.performance?.waterfallMaxRows]);
+  }, [maxRows]);
 
   // Push new spectrum data to waterfall
   useEffect(() => {
@@ -85,7 +81,7 @@ export const EnhancedRfWaterfall: React.FC<Props> = ({ frame }) => {
     }
 
     waterfall.pushRow(magnitudes);
-  }, [frame]);
+  }, [frame, maxRows]);
 
   // Draw frequency axis overlay
   useEffect(() => {
@@ -121,27 +117,14 @@ export const EnhancedRfWaterfall: React.FC<Props> = ({ frame }) => {
     frame: RfSpectrumFrame,
     width: number,
   ) => {
-    const startHz = frame.startHz;
-    const endHz = frame.startHz + frame.bins.length * frame.binSizeHz;
-
     ctx.fillStyle = '#aaa';
     ctx.font = '10px monospace';
-    ctx.textAlign = 'center';
-
-    // Label count adapts to width so ~80px-wide labels never overlap
-    const divisions = Math.max(2, Math.min(5, Math.floor(width / 85)));
-    for (let i = 0; i <= divisions; i++) {
-      const freq = startHz + (i / divisions) * (endHz - startHz);
-      const xPos = (i / divisions) * width;
-      ctx.fillText(formatFrequency(freq), xPos, 18);
-    }
-
-    // Tick marks
     ctx.strokeStyle = '#666';
     ctx.lineWidth = 1;
-
-    for (let i = 0; i <= divisions; i++) {
-      const xPos = (i / divisions) * width;
+    for (const { label, fraction, align } of frequencyTicks(frame, width)) {
+      const xPos = fraction * width;
+      ctx.textAlign = align;
+      ctx.fillText(label, xPos, 18);
       ctx.beginPath();
       ctx.moveTo(xPos, 0);
       ctx.lineTo(xPos, 5);

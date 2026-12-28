@@ -1,9 +1,12 @@
+import { RF_BANDS, isRfBand, type SweepCoverage, type RtlTcpStatus } from '../../types/rf.js';
+import type { GpsFix } from '../gpsClient.js';
 import { SignalDatabase } from '../storage/signalDb.js';
 import { TypedEventEmitter } from '../utils/typedEventEmitter.js';
 
 import { PeakDetector } from './peakDetector.js';
 import { PsdEngine, type SpectrumFrame } from './psdEngine.js';
-import { RtlTcpClient, type RtlTcpOptions } from './rtlTcpClient.js';
+import { RtlTcpClient } from './rtlTcpClient.js';
+import { FFT_SIZE, offsetCenter, sweepSteps } from './tuning.js';
 
 export type ScanParams = {
   band?: string;
@@ -11,12 +14,21 @@ export type ScanParams = {
   sampleRate?: number;
   gain?: number | 'auto';
   spanHz?: number;
+  sweep?: boolean;
 };
 
 type RfControllerEvents = {
-  spectrum: (frame: SpectrumFrame & { peaks: Array<{ frequency: number; power: number }> }) => void;
+  spectrum: (
+    frame: SpectrumFrame & {
+      coverage?: SweepCoverage;
+      commandedCenterHz: number;
+      peaks: Array<{ frequency: number; power: number }>;
+    },
+  ) => void;
   error: (err: Error) => void;
   disconnect: () => void;
+  reset: () => void;
+  recordingError: (err: Error) => void;
 };
 
 export class RfController extends TypedEventEmitter<RfControllerEvents> {
@@ -25,7 +37,16 @@ export class RfController extends TypedEventEmitter<RfControllerEvents> {
   private current: ScanParams | null = null;
   private readonly peakDetector: PeakDetector;
 
-  constructor(private readonly signalDb: SignalDatabase) {
+  private coverage?: SweepCoverage;
+  private commandedCenterHz = 0;
+  private startedAt?: number;
+  private lastError?: string;
+  private generation = 0;
+  constructor(
+    private readonly signalDb: SignalDatabase,
+    private readonly endpoint: { host?: string; port?: number } = {},
+    private readonly position: () => GpsFix | null = () => null,
+  ) {
     super();
     // Configure advanced peak detection
     this.peakDetector = new PeakDetector({
@@ -33,69 +54,160 @@ export class RfController extends TypedEventEmitter<RfControllerEvents> {
       minPower: -80, // Minimum -80 dBFS
       minWidth: 1, // At least 1 bin wide
       maxPeaks: 50, // Top 50 peaks
-      noiseMethod: 'percentile',
-      noisePercentile: 0.1, // 10th percentile
+      noiseMethod: 'median',
       excludeDc: true, // Exclude DC bin
     });
   }
 
   isRunning(): boolean {
-    return Boolean(this.rtl);
+    return this.rtl?.isConnected() ?? false;
   }
 
   async start(params: ScanParams): Promise<void> {
-    await this.stop();
-    this.current = params;
-    const centerHz = params.centerHz ?? 118_000_000;
-    const sampleRate = params.sampleRate ?? 2_048_000;
-
-    const rtlOptions: RtlTcpOptions = {
-      centerHz,
+    const band = isRfBand(params.band) ? params.band : undefined;
+    if (params.sweep && !band) throw new Error('A sweep requires a known band');
+    const preset = band ? RF_BANDS[band] : undefined;
+    const centerHz = params.centerHz ?? preset?.centerHz ?? 118_000_000;
+    const sampleRate = params.sampleRate ?? preset?.sampleRate ?? 2_048_000;
+    if (params.sweep && (sampleRate !== preset?.sampleRate || centerHz !== preset?.centerHz))
+      throw new Error('Use the preset center and sample rate for sweeps');
+    const version = ++this.generation;
+    this.release();
+    this.lastError = undefined;
+    const gain = params.gain ?? 'auto';
+    this.current = { ...params, centerHz, sampleRate, gain };
+    this.coverage = band && params.sweep ? { activeStep: 0, steps: sweepSteps(band) } : undefined;
+    this.beginWindow(centerHz, sampleRate, gain);
+    const rtl = new RtlTcpClient({
+      ...this.endpoint,
+      centerHz: this.commandedCenterHz,
       sampleRate,
-      gain: params.gain ?? 'auto',
-    };
-
-    this.rtl = new RtlTcpClient(rtlOptions);
-    this.psd = new PsdEngine({
-      fftSize: 1_024,
-      frameRateHz: 5,
-      sampleRate,
-      avgFrames: 2,
+      gain,
+    });
+    this.rtl = rtl;
+    rtl.on('iq', (buffer) => this.psd?.pushIq(buffer, this.commandedCenterHz));
+    this.rtl.on('error', (err) => {
+      this.lastError = err.message;
+      this.emit('error', err);
+    });
+    this.rtl.on('disconnect', () => {
+      this.release();
+      this.emit('disconnect');
     });
 
-    this.rtl.on('iq', (buffer) => {
-      if (!this.psd) {
+    try {
+      await this.rtl.start();
+      if (version !== this.generation || !this.isRunning()) throw new Error('Scan cancelled');
+      this.startedAt = Date.now();
+    } catch (error) {
+      if (version === this.generation) {
+        this.lastError = String(error);
+        this.release();
+      }
+      throw error;
+    }
+  }
+
+  private beginWindow(centerHz: number, sampleRate: number, gain: number | 'auto') {
+    const step = this.coverage?.steps[this.coverage.activeStep];
+    const commandedCenterHz = offsetCenter(step?.fromHz ?? centerHz, sampleRate);
+    this.commandedCenterHz = commandedCenterHz;
+    this.psd?.removeAllListeners();
+    this.peakDetector.clearHistory();
+    const psd = new PsdEngine({ fftSize: FFT_SIZE, frameRateHz: 5, sampleRate });
+    this.psd = psd;
+    let frames = 0;
+    psd.on('spectrum', (frame) => {
+      const { ts, binSizeHz } = frame;
+      const peaks = this.peakDetector.detectPeaks(frame.bins, frame.startHz, binSizeHz, step);
+      const fix = this.position();
+      const requestedCenterHz = step ? (step.fromHz + step.toHz) / 2 : centerHz;
+      try {
+        for (const peak of peaks) {
+          this.signalDb.insertPeak(ts, peak.frequency / 1e6, peak.power, peak.width * binSizeHz, {
+            centerHz: commandedCenterHz,
+            requestedCenterHz,
+            sampleRate,
+            gain,
+            fix,
+          });
+        }
+      } catch (error) {
+        this.emit('recordingError', error as Error);
+        this.fail(error);
         return;
       }
-      const iq = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.length);
-      this.psd.pushIq(iq, centerHz);
-    });
-    this.rtl.on('error', (err) => this.emit('error', err));
-    this.rtl.on('disconnect', () => this.emit('disconnect'));
-
-    this.psd.on('spectrum', (frame) => {
-      const peaks = this.pickPeaks(frame);
-      const ts = frame.ts;
-      for (const peak of peaks) {
-        this.signalDb.insertPeak(ts, peak.frequency / 1_000_000, peak.power, frame.binSizeHz);
+      let display = frame;
+      if (step && this.coverage) {
+        const { activeStep, steps } = this.coverage;
+        // Each publication owns an immutable snapshot of the completed ranges.
+        this.coverage = {
+          activeStep,
+          steps: steps.map((entry, i) =>
+            i === activeStep ? { ...entry, lastSampledAt: ts } : entry,
+          ),
+        };
+        const first = Math.round((step.fromHz - frame.startHz) / binSizeHz);
+        const count = Math.ceil((step.toHz - step.fromHz) / binSizeHz);
+        display = { ...frame, startHz: step.fromHz, bins: frame.bins.slice(first, first + count) };
       }
-      this.emit('spectrum', { ...frame, peaks });
+      this.emit('spectrum', { ...display, commandedCenterHz, coverage: this.coverage, peaks });
+      if (this.psd !== psd || !this.rtl || !this.coverage || ++frames < 2) return;
+      const { activeStep, steps } = this.coverage;
+      this.coverage = { activeStep: (activeStep + 1) % steps.length, steps };
+      // Detach the old engine before consuming any more bytes from this callback.
+      this.beginWindow(centerHz, sampleRate, gain);
+      try {
+        this.rtl.retune(this.commandedCenterHz);
+      } catch (error) {
+        this.fail(error);
+      }
     });
+  }
 
-    await this.rtl.start();
+  private fail(error: unknown) {
+    this.lastError = String(error);
+    this.release();
+    this.emit('error', error instanceof Error ? error : new Error(String(error)));
+    this.emit('disconnect');
+  }
+
+  getStatus(): RtlTcpStatus {
+    return {
+      connected: this.isRunning(),
+      lastConnectedAt: this.startedAt,
+      lastError: this.lastError,
+      ...(this.isRunning()
+        ? { ...this.current, commandedCenterHz: this.commandedCenterHz, coverage: this.coverage }
+        : {}),
+    };
+  }
+
+  async retry() {
+    if (!this.current) return false;
+    await this.start(this.current);
+    return true;
   }
 
   async stop(): Promise<void> {
+    this.generation++;
+    this.current = null;
+    this.release();
+  }
+
+  private release(): void {
+    this.coverage = undefined;
+    this.peakDetector.clearHistory();
     if (this.rtl) {
       this.rtl.removeAllListeners();
       this.rtl.stop();
       this.rtl = null;
+      this.emit('reset');
     }
     if (this.psd) {
       this.psd.removeAllListeners();
       this.psd = null;
     }
-    this.current = null;
   }
 
   /**
@@ -109,7 +221,7 @@ export class RfController extends TypedEventEmitter<RfControllerEvents> {
         this.peakDetector.setSensitivity({
           minSnrDb: 10, // 10 dB above noise floor
           minPower: -75, // Higher minimum power
-          minWidth: 2, // Wider peaks only
+          minWidth: 1, // A strong, bin-centered signal can occupy a single bin.
           maxPeaks: 30, // Fewer peaks
         });
         break;
@@ -134,21 +246,5 @@ export class RfController extends TypedEventEmitter<RfControllerEvents> {
         });
         break;
     }
-  }
-
-  private pickPeaks(
-    frame: SpectrumFrame,
-  ): Array<{ frequency: number; power: number; snr?: number }> {
-    const { bins, binSizeHz, startHz } = frame;
-
-    // Use advanced peak detector
-    const peaks = this.peakDetector.detectPeaks(bins, startHz, binSizeHz);
-
-    // Map to expected format (with optional SNR)
-    return peaks.map((peak) => ({
-      frequency: peak.frequency,
-      power: peak.power,
-      snr: peak.snr,
-    }));
   }
 }

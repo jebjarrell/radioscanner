@@ -13,6 +13,16 @@
 
 set -e  # Exit on error
 
+case "${1:-}" in
+  --dry-run)
+    printf '%s\n' 'Preview only. No changes will be made.' \
+      'Apply performs a system upgrade and installs or configures Node, SDR, ADS-B, Kismet and GPS services.'
+    exit 0
+    ;;
+  "") ;;
+  *) echo "Usage: $0 [--dry-run]" >&2; exit 2 ;;
+esac
+
 # Colors for output
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -460,52 +470,3 @@ echo "- docs/TROUBLESHOOTING.md"
 echo ""
 
 exit 0
-
-# Ensure Kismet web binds to localhost and has auth
-if [ -f /etc/kismet/kismet.conf ]; then
-  sudo sed -i 's/^#\?httpd_host.*/httpd_host=127.0.0.1/' /etc/kismet/kismet.conf || true
-  sudo sed -i 's/^#\?httpd_username.*/httpd_username=admin/' /etc/kismet/kismet.conf || true
-  sudo sed -i 's/^#\?httpd_password.*/httpd_password=change_me/' /etc/kismet/kismet.conf || true
-fi
-
-
-# --- Enhancements: Dry Run, Backup, Verification ---
-
-# Dry run mode: ./setup_v4.sh --dry-run
-if [ "$1" = "--dry-run" ]; then
-  DRY_RUN=true
-  echo "[setup] DRY RUN MODE - No changes will be made"
-fi
-
-backup_configs() {
-  if [ -f /etc/kismet/kismet.conf ]; then
-    sudo cp /etc/kismet/kismet.conf /etc/kismet/kismet.conf.backup.$(date +%Y%m%d)
-  fi
-}
-
-verify_installation() {
-  echo "[setup] Running verification tests..."
-  if rtl_test -t 2>&1 | grep -q "Found"; then
-    echo "✅ RTL-SDR detected"
-  else
-    echo "⚠️  RTL-SDR not detected"
-  fi
-
-  if systemctl is-active --quiet dump1090-mutability; then
-    echo "✅ DUMP1090 running"
-  else
-    echo "⚠️  DUMP1090 not running"
-  fi
-
-  if pgrep kismet >/dev/null; then
-    echo "✅ Kismet running"
-  else
-    echo "⚠️  Kismet not running"
-  fi
-
-  if timeout 2 gpspipe -w -n 1 >/dev/null 2>&1; then
-    echo "✅ GPS responding"
-  else
-    echo "⚠️  GPS not responding"
-  fi
-}

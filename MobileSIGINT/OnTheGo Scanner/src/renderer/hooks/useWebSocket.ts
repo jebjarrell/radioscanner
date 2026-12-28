@@ -27,8 +27,14 @@ export const useWebSocket = (url: string) => {
       url,
       {
         onOpen: () => setConnected(true),
-        onClose: () => setConnected(false),
-        onError: () => setConnected(false),
+        onClose: () => {
+          setTelemetry(null);
+          setConnected(false);
+        },
+        onError: () => {
+          setTelemetry(null);
+          setConnected(false);
+        },
         onMessage: (event) => {
           try {
             const payload = decodePayload(event.data);

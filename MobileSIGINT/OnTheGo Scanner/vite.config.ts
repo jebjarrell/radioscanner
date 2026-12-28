@@ -9,6 +9,7 @@ const renderer =
   rendererPkg as unknown as (typeof import('vite-plugin-electron-renderer'))['default'];
 
 export default defineConfig({
+  base: './',
   resolve: {
     alias: {
       '@renderer': path.resolve(__dirname, 'src/renderer'),

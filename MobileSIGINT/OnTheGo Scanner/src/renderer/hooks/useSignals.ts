@@ -17,7 +17,7 @@ export const useSignals = (): SignalSample[] => {
 
     const load = async () => {
       try {
-        const response = await fetch(`${BACKEND_URL}/api/signals`);
+        const response = await fetch(`${BACKEND_URL}/api/signals?active=1`);
         if (!response.ok) {
           return;
         }

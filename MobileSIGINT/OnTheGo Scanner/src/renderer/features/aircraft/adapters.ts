@@ -22,6 +22,8 @@ export function fromTelemetry(entry: TelemetryAircraft, now: number): Aircraft |
           ? Math.round(entry.vert_rate)
           : null,
     squawk: typeof entry.squawk === 'string' ? entry.squawk : null,
-    lastSeen: typeof entry.seen === 'number' ? now - Math.max(entry.seen, 0) * 1_000 : now,
+    lastSeen:
+      entry.observedAt ??
+      (typeof entry.seen === 'number' ? now - Math.max(entry.seen, 0) * 1_000 : now),
   };
 }

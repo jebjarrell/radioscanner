@@ -2,9 +2,7 @@ import BetterSqlite3 from 'better-sqlite3';
 
 import type { AircraftRecord } from './validation.js';
 
-const MAX_RECORDS = 500;
-
-const csvEscape = (value: unknown): string => {
+export const csvEscape = (value: unknown): string => {
   if (value === null || value === undefined) {
     return '';
   }
@@ -16,78 +14,38 @@ const csvEscape = (value: unknown): string => {
 };
 
 export class AircraftDatabase {
-  private readonly insertStmt: BetterSqlite3.Statement<AircraftRecord>;
+  private readonly insertStmt: BetterSqlite3.Statement<AircraftRecord & { source: string }>;
 
-  constructor(private readonly db: BetterSqlite3.Database) {
+  constructor(
+    private readonly db: BetterSqlite3.Database,
+    private readonly source: 'live' | 'mock' = 'live',
+  ) {
     this.db.exec(`
-      CREATE TABLE IF NOT EXISTS aircraft (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        icao TEXT UNIQUE NOT NULL,
-        callsign TEXT,
-        altitude INTEGER,
-        speed INTEGER,
-        heading INTEGER,
-        lat REAL,
-        lon REAL,
-        vertical_rate INTEGER,
-        squawk TEXT,
-        last_seen INTEGER,
-        created_at INTEGER DEFAULT (strftime('%s','now')*1000)
+      CREATE TABLE IF NOT EXISTS aircraft_observations(
+        icao TEXT NOT NULL,callsign TEXT,altitude REAL,speed REAL,heading REAL,
+        lat REAL,lon REAL,vertical_rate REAL,squawk TEXT,last_seen INTEGER NOT NULL,
+        source TEXT NOT NULL,PRIMARY KEY(icao,last_seen,source)
       );
-      CREATE INDEX IF NOT EXISTS idx_aircraft_icao ON aircraft(icao);
-      CREATE INDEX IF NOT EXISTS idx_aircraft_last_seen ON aircraft(last_seen);
+      CREATE INDEX IF NOT EXISTS idx_aircraft_time ON aircraft_observations(last_seen);
     `);
-    this.insertStmt = this.db.prepare(`
-      INSERT INTO aircraft (icao, callsign, altitude, speed, heading, lat, lon, vertical_rate, squawk, last_seen)
-      VALUES (@icao, @callsign, @altitude, @speed, @heading, @lat, @lon, @verticalRate, @squawk, @ts)
-      ON CONFLICT(icao) DO UPDATE SET
-        callsign=excluded.callsign,
-        altitude=excluded.altitude,
-        speed=excluded.speed,
-        heading=excluded.heading,
-        lat=excluded.lat,
-        lon=excluded.lon,
-        vertical_rate=excluded.vertical_rate,
-        squawk=excluded.squawk,
-        last_seen=excluded.last_seen
-    `);
+    if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aircraft'").get()) {
+      db.exec(`INSERT OR IGNORE INTO aircraft_observations
+        SELECT icao,callsign,altitude,speed,heading,lat,lon,vertical_rate,squawk,last_seen,'legacy-unverified'
+        FROM aircraft WHERE last_seen IS NOT NULL`);
+    }
+    this.insertStmt = db.prepare(`INSERT OR IGNORE INTO aircraft_observations
+      VALUES(@icao,@callsign,@altitude,@speed,@heading,@lat,@lon,@verticalRate,@squawk,@ts,@source)`);
   }
-
   insertBatch(records: AircraftRecord[]): void {
-    if (!records.length) {
-      return;
-    }
-    try {
-      const tx = this.db.transaction((rows: AircraftRecord[]) => {
-        for (const record of rows) {
-          this.insertStmt.run(record);
-        }
-        this.db.exec(`
-          DELETE FROM aircraft
-          WHERE id NOT IN (
-            SELECT id FROM aircraft
-            ORDER BY last_seen DESC
-            LIMIT ${MAX_RECORDS}
-          )
-        `);
-      });
-      tx(records);
-    } catch (error) {
-      console.error('Failed to insert aircraft batch:', { count: records.length }, error);
-      // Non-critical: don't throw, allow telemetry to continue
-    }
+    this.db.transaction(() => {
+      for (const row of records) this.insertStmt.run({ ...row, source: this.source });
+    })();
   }
 
   getCount(): number {
-    try {
-      const row = this.db.prepare(`SELECT COUNT(*) as count FROM aircraft`).get() as {
-        count: number;
-      };
-      return row?.count ?? 0;
-    } catch (error) {
-      console.error('Failed to get aircraft count:', error);
-      return 0;
-    }
+    return (
+      this.db.prepare('SELECT COUNT(*) AS n FROM aircraft_observations').get() as { n: number }
+    ).n;
   }
 
   getRecent(limit: number = 200): Array<{
@@ -106,7 +64,8 @@ export class AircraftDatabase {
       .prepare(
         `
       SELECT icao, callsign, altitude, speed, heading, lat, lon, vertical_rate, squawk, last_seen
-      FROM aircraft
+      FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY icao ORDER BY last_seen DESC) AS rank FROM aircraft_observations)
+      WHERE rank=1
       ORDER BY last_seen DESC
       LIMIT ?
     `,
@@ -130,8 +89,8 @@ export class AircraftDatabase {
       const rows = this.db
         .prepare(
           `
-        SELECT icao, callsign, altitude, speed, heading, lat, lon, last_seen
-        FROM aircraft
+        SELECT icao, callsign, altitude, speed, heading, lat, lon, last_seen,source
+        FROM aircraft_observations
         WHERE (? IS NULL OR last_seen >= ?)
           AND (? IS NULL OR last_seen <= ?)
         ORDER BY last_seen DESC
@@ -146,9 +105,10 @@ export class AircraftDatabase {
         lat: number | null;
         lon: number | null;
         last_seen: number;
+        source: string;
       }>;
 
-      const header = 'ICAO,Callsign,Altitude,Speed,Heading,Latitude,Longitude,LastSeen\n';
+      const header = 'ICAO,Callsign,Altitude,Speed,Heading,Latitude,Longitude,LastSeen,Source\n';
       const body = rows
         .map((row) =>
           [
@@ -160,6 +120,7 @@ export class AircraftDatabase {
             csvEscape(row.lat),
             csvEscape(row.lon),
             csvEscape(new Date(row.last_seen).toISOString()),
+            row.source,
           ].join(','),
         )
         .join('\n');

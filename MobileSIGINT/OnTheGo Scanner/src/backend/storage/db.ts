@@ -9,7 +9,12 @@ const ensureDir = (p: string) => {
   }
 };
 
-const SETTINGS_DB_FILE = process.env.SETTINGS_DB_FILE || path.join('.', 'data', 'settings.sqlite');
+export const mockMode = ['1', 'true', 'yes', 'on'].includes(
+  process.env.USE_MOCK_DATA?.trim().toLowerCase() ?? '',
+);
+const SETTINGS_DB_FILE = mockMode
+  ? ':memory:'
+  : process.env.SETTINGS_DB_FILE || path.join('.', 'data', 'settings.sqlite');
 ensureDir(path.dirname(path.resolve(SETTINGS_DB_FILE)));
 
 const settingsDb = new BetterSqlite3(SETTINGS_DB_FILE);
@@ -23,29 +28,23 @@ settingsDb.exec(`
 `);
 
 const resolveSessionDbPath = (): string => {
+  if (mockMode) return ':memory:';
   if (process.env.SESSION_DB_FILE) {
     return process.env.SESSION_DB_FILE;
   }
-  try {
-    const readMode = (key: string): string | undefined =>
-      (
-        settingsDb.prepare(`SELECT value FROM user_settings WHERE key = ?`).get(key) as
-          | { value: string }
-          | undefined
-      )?.value;
-    // Current key, falling back to the pre-settings-panel legacy key
-    const value = readMode('session.storageMode') ?? readMode('session_storage_mode');
-    const mode = value === 'disk' ? 'disk' : 'memory';
-    if (mode === 'disk') {
-      const defaultPath = path.join('.', 'data', 'session.sqlite');
-      ensureDir(path.dirname(path.resolve(defaultPath)));
-      return defaultPath;
-    }
-  } catch (err) {
-    if (process.env.NODE_ENV !== 'production') {
-      console.warn('[db] failed to read session storage mode', err);
-    }
-  }
+  // An unreadable or invalid disk preference must not silently start an
+  // in-memory session. New sessions without a preference still use memory.
+  const setting = settingsDb
+    .prepare(
+      `
+    SELECT value FROM user_settings
+    WHERE key IN ('session.storageMode', 'session_storage_mode')
+    ORDER BY key = 'session.storageMode' DESC LIMIT 1
+  `,
+    )
+    .get() as { value: string } | undefined;
+  if (setting?.value === 'disk') return path.join('.', 'data', 'session.sqlite');
+  if (setting && setting.value !== 'memory') throw new Error('Invalid session storage mode');
   return ':memory:';
 };
 
@@ -55,6 +54,16 @@ if (SESSION_DB_FILE !== ':memory:') {
 }
 
 export const sessionDb = new BetterSqlite3(SESSION_DB_FILE);
+// Backups include this marker. A demo saved explicitly must never become a live session.
+if (
+  !mockMode &&
+  sessionDb.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scanner_demo'").get()
+) {
+  sessionDb.close();
+  settingsDb.close();
+  throw new Error('Demo backup selected as a live session. Choose a different session file.');
+}
+if (mockMode) sessionDb.exec('CREATE TABLE scanner_demo (is_demo INTEGER)');
 export { settingsDb };
 
 console.log(

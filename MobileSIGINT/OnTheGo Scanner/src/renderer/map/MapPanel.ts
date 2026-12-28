@@ -98,6 +98,8 @@ interface MatrixRow {
 interface MapPanelOptions {
   version: string;
   mapStyleId?: string;
+  center?: [number, number];
+  zoom?: number;
   onAircraftClick?: (icao: string) => void;
   onDroneClick?: (droneId: string) => void;
 }
@@ -149,10 +151,11 @@ export class MapPanel {
   private droneMarkers = new Map<string, Marker>();
   private operatorMarkers = new Map<string, Marker>();
   private droneLines = new Map<string, string>();
-  private signalMarkers: { rtl: Marker; gps: Marker } | null = null;
+  private signalMarkers: Marker | null = null;
   private currentDrones: Drone[] = [];
   private mapReady = false;
   private currentMapStyleId: string;
+  private centeredOnFix = false;
 
   constructor(root: HTMLElement, options: MapPanelOptions) {
     this.root = root;
@@ -181,6 +184,7 @@ export class MapPanel {
     version.className = 'map-panel__version';
     version.textContent = `v${options.version}`;
     titleGroup.append(version);
+    if ('onthego' in window) titleGroup.append('Offline plot (no basemap)');
     this.versionBadge = version;
 
     this.telemetryBadge = document.createElement('span');
@@ -225,7 +229,7 @@ export class MapPanel {
     this.waterfallContainer.append(waterfallCanvasEl);
     this.waterfall = new WaterfallCanvas(waterfallCanvasEl, { maxRows: DEFAULT_WATERFALL_ROWS });
 
-    this.map = this.createMap();
+    this.map = this.createMap(options.center, options.zoom);
     this.map.once('load', () => {
       this.mapReady = true;
       if (this.layerState.drones && this.currentDrones.length) {
@@ -281,6 +285,11 @@ export class MapPanel {
 
   public updateTelemetry(frame: TelemetryFrame): void {
     this.latestFrame = frame;
+    const fix = frame.health.gps.lastFix;
+    if (!this.centeredOnFix && frame.health.gps.connected && fix) {
+      this.map.jumpTo({ center: [fix.lon, fix.lat] });
+      this.centeredOnFix = true;
+    }
     this.refreshLayers();
     this.refreshStatusBar();
   }
@@ -332,7 +341,7 @@ export class MapPanel {
   }
 
   public setMapStyle(styleId: string): void {
-    if (styleId === this.currentMapStyleId) {
+    if ('onthego' in window || styleId === this.currentMapStyleId) {
       return;
     }
     this.currentMapStyleId = styleId;
@@ -360,12 +369,21 @@ export class MapPanel {
     this.waterfall.pushRow(row);
   }
 
-  private createMap(): MapLibreMap {
+  private createMap(center = MAP_DEFAULT_CENTER, zoom = DEFAULT_ZOOM): MapLibreMap {
     const map = new MapLibreMap({
       container: this.mapContainer,
-      style: resolveMapStyleUrl(this.currentMapStyleId),
-      center: MAP_DEFAULT_CENTER,
-      zoom: DEFAULT_ZOOM,
+      style:
+        'onthego' in window
+          ? {
+              version: 8,
+              sources: {},
+              layers: [
+                { id: 'background', type: 'background', paint: { 'background-color': '#1a1a1a' } },
+              ],
+            }
+          : resolveMapStyleUrl(this.currentMapStyleId),
+      center,
+      zoom,
       attributionControl: false,
     });
     map.addControl(new NavigationControl({ showZoom: true, showCompass: true }), 'top-right');
@@ -843,56 +861,25 @@ export class MapPanel {
   }
 
   private renderSignalMarkers(): void {
-    if (!this.latestFrame) {
+    const gps = this.latestFrame?.health.gps;
+    if (!gps?.connected || !gps.lastFix) {
       this.removeSignalMarkers();
       return;
     }
-
-    const center = this.map.getCenter();
-    const rtlPosition: [number, number] = [center.lng - 0.05, center.lat - 0.02];
-    const gpsPosition: [number, number] = [center.lng + 0.05, center.lat - 0.02];
-
+    const { lon, lat } = gps.lastFix;
     if (!this.signalMarkers) {
-      const rtlElement = document.createElement('div');
-      rtlElement.className = 'map-marker map-marker--signal';
-      rtlElement.dataset.type = 'rtl';
-
-      const gpsElement = document.createElement('div');
-      gpsElement.className = 'map-marker map-marker--signal';
-      gpsElement.dataset.type = 'gps';
-
-      this.signalMarkers = {
-        rtl: new Marker({ element: rtlElement, anchor: 'center' })
-          .setLngLat(rtlPosition)
-          .addTo(this.map),
-        gps: new Marker({ element: gpsElement, anchor: 'center' })
-          .setLngLat(gpsPosition)
-          .addTo(this.map),
-      };
-    } else {
-      this.signalMarkers.rtl.setLngLat(rtlPosition);
-      this.signalMarkers.gps.setLngLat(gpsPosition);
-    }
-
-    const rtlElement = this.signalMarkers.rtl.getElement();
-    rtlElement.classList.toggle('map-marker--active', this.latestFrame.signals.rtlTcpConnected);
-    rtlElement.classList.toggle('map-marker--inactive', !this.latestFrame.signals.rtlTcpConnected);
-    rtlElement.title = this.latestFrame.signals.rtlTcpConnected
-      ? 'RTL-SDR connected'
-      : 'RTL-SDR offline';
-
-    const gpsElement = this.signalMarkers.gps.getElement();
-    gpsElement.classList.toggle('map-marker--active', this.latestFrame.signals.gpsConnected);
-    gpsElement.classList.toggle('map-marker--inactive', !this.latestFrame.signals.gpsConnected);
-    gpsElement.title = this.latestFrame.signals.gpsConnected ? 'GPS lock' : 'GPS offline';
+      const el = document.createElement('div');
+      el.className = 'map-marker map-marker--signal map-marker--active';
+      el.dataset.type = 'gps';
+      el.title = 'GPS position';
+      this.signalMarkers = new Marker({ element: el, anchor: 'center' })
+        .setLngLat([lon, lat])
+        .addTo(this.map);
+    } else this.signalMarkers.setLngLat([lon, lat]);
   }
 
   private removeSignalMarkers(): void {
-    if (!this.signalMarkers) {
-      return;
-    }
-    this.signalMarkers.rtl.remove();
-    this.signalMarkers.gps.remove();
+    this.signalMarkers?.remove();
     this.signalMarkers = null;
   }
 
@@ -921,7 +908,7 @@ export class MapPanel {
     this.updateStatusEntry('rtlTcp', {
       online: health.rtlTcp.connected,
       value: health.rtlTcp.connected ? 'Connected' : 'Offline',
-      lastSeenMs: health.rtlTcp.lastConnectedAt ?? health.timestamp,
+      lastSeenMs: health.rtlTcp.lastConnectedAt ?? null,
     });
 
     this.updateStatusEntry('dump1090', {
@@ -931,15 +918,20 @@ export class MapPanel {
     });
 
     this.updateStatusEntry('kismet', {
-      online: health.kismet.available,
-      value: health.kismet.available ? 'Available' : 'Unavailable',
+      online: health.kismet.ridEnabled,
+      value: health.kismet.ridEnabled ? 'RID ready' : 'RID unavailable',
       lastSeenMs: health.kismet.lastChecked ?? null,
     });
 
-    const gpsLast = health.gps.lastFix?.timestamp ?? health.gps.lastChecked ?? null;
+    const gpsLast = health.gps.lastFix?.timestamp ?? null;
     this.updateStatusEntry('gps', {
-      online: health.gps.connected,
-      value: health.gps.connected ? 'Locked' : 'No Fix',
+      online: health.gps.connected && !!health.gps.lastFix,
+      value:
+        health.gps.connected && health.gps.lastFix
+          ? frame.mode === 'mock'
+            ? 'Demo'
+            : 'GPSD fix'
+          : 'No Fix',
       lastSeenMs: gpsLast,
     });
 
@@ -953,8 +945,8 @@ export class MapPanel {
     return {
       rtlTcp: Boolean(health?.rtlTcp.connected),
       dump1090: Boolean(health?.dump1090.healthy),
-      kismet: Boolean(health?.kismet.available),
-      gps: Boolean(health?.gps.connected),
+      kismet: Boolean(health?.kismet.ridEnabled || this.latestFrame?.drone.bluetoothAvailable),
+      gps: Boolean(health?.gps.connected && health.gps.lastFix),
     };
   }
 

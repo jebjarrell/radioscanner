@@ -1,10 +1,13 @@
 import { useEffect, useState } from 'react';
 
 import { WEBSOCKET_URL } from '../../config/client.js';
+import type { SweepCoverage } from '../../types/rf.js';
 import { connectWS } from '../services/wsReconnect';
 
 export type RfSpectrumFrame = {
   startHz: number;
+  commandedCenterHz?: number;
+  coverage?: SweepCoverage;
   binSizeHz: number;
   bins: number[];
   ts: number;
@@ -33,6 +36,7 @@ export function useRfStream(): RfSpectrumFrame | null {
     const stop = connectWS(
       WEBSOCKET_URL,
       {
+        onClose: () => setFrame(null),
         onMessage: (event) => {
           try {
             const raw = decodePayload(event.data);
@@ -42,7 +46,7 @@ export function useRfStream(): RfSpectrumFrame | null {
             const payload = JSON.parse(raw);
             if (payload?.type === 'rf_spectrum') {
               setFrame(payload.payload as RfSpectrumFrame);
-            }
+            } else if (payload?.signals?.rtlTcpConnected === false) setFrame(null);
           } catch (err) {
             if (process.env.NODE_ENV !== 'production') {
               console.error('[rf] bad spectrum frame', err);
